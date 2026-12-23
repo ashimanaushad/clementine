@@ -2,6 +2,7 @@
 #include <locale.h>
 #include <ncurses.h>
 #include <string.h>
+#include <stddef.h>
 
 #include "ui.h"
 
@@ -11,6 +12,47 @@ typedef enum {
     NORMAL_MODE,
     INSERT_MODE
 } EditorMode;
+
+/* Convert cursor offset into line and column. */
+static void offset_to_position(const char *text, size_t offset,
+                               size_t *line, size_t *column)
+{
+    *line = 0;
+    *column = 0;
+
+    for (size_t i = 0; i < offset; i++) {
+        if (text[i] == '\n') {
+            (*line)++;
+            *column = 0;
+        } else {
+            (*column)++;
+        }
+    }
+}
+
+/* Convert line and column into a text offset. */
+static size_t position_to_offset(const char *text, size_t length,
+                                 size_t target_line, size_t target_column)
+{
+    size_t line = 0;
+    size_t column = 0;
+    size_t i = 0;
+
+    while (i < length && line < target_line) {
+        if (text[i] == '\n') {
+            line++;
+        }
+        i++;
+    }
+
+    while (i < length && text[i] != '\n' &&
+           column < target_column) {
+        column++;
+        i++;
+    }
+
+    return i;
+}
 
 int ui_init(void)
 {
@@ -38,14 +80,29 @@ void ui_run(void)
     EditorMode mode = NORMAL_MODE;
     char text[MAX_TEXT] = "";
     size_t length = 0;
-    int cursor_y = 3;
-    int cursor_x = 0;
+    size_t cursor = 0;
+    size_t view_top = 0;
     int ch;
     int max_y;
     int max_x;
 
     while (1) {
+        size_t cursor_line;
+        size_t cursor_column;
+
         getmaxyx(stdscr, max_y, max_x);
+
+        offset_to_position(text, cursor,
+                           &cursor_line, &cursor_column);
+
+        /* Keep cursor visible while scrolling. */
+        if (cursor_line < view_top) {
+            view_top = cursor_line;
+        }
+
+        if (cursor_line >= view_top + (size_t)(max_y - 4)) {
+            view_top = cursor_line - (size_t)(max_y - 5);
+        }
 
         clear();
 
@@ -56,13 +113,37 @@ void ui_run(void)
                      ? "-- NORMAL MODE --"
                      : "-- INSERT MODE --");
 
-        mvaddnstr(3, 0, text, max_x - 1);
+        /* Render document lines. */
+        size_t line = 0;
+        size_t column = 0;
+
+        for (size_t i = 0; i < length; i++) {
+            if (text[i] == '\n') {
+                line++;
+                column = 0;
+            } else {
+                if (line >= view_top &&
+                    line - view_top < (size_t)(max_y - 4) &&
+                    column < (size_t)(max_x - 1)) {
+                    mvaddch(3 + (int)(line - view_top),
+                            (int)column, text[i]);
+                }
+                column++;
+            }
+        }
 
         mvprintw(max_y - 1, 0,
                  "Length: %zu | i: Insert | Esc: Normal | q: Quit",
                  length);
 
-        move(cursor_y, cursor_x);
+        int screen_y = 3 + (int)(cursor_line - view_top);
+        int screen_x = (int)cursor_column;
+
+        if (screen_y >= 3 && screen_y < max_y - 1 &&
+            screen_x >= 0 && screen_x < max_x) {
+            move(screen_y, screen_x);
+        }
+
         refresh();
 
         ch = getch();
@@ -74,14 +155,30 @@ void ui_run(void)
                     break;
 
                 case 'h':
-                    if (cursor_x > 0)
-                        cursor_x--;
+                    if (cursor > 0 && text[cursor - 1] != '\n') {
+                        cursor--;
+                    }
                     break;
 
                 case 'l':
-                    if (cursor_x < (int)length && cursor_x < max_x - 1)
-                        cursor_x++;
+                    if (cursor < length && text[cursor] != '\n') {
+                        cursor++;
+                    }
                     break;
+
+                case 'j':
+                case 'k': {
+                    size_t target_line = cursor_line;
+                    if (ch == 'j') {
+                        target_line++;
+                    } else if (target_line > 0) {
+                        target_line--;
+                    }
+
+                    cursor = position_to_offset(
+                        text, length, target_line, cursor_column);
+                    break;
+                }
 
                 case 'q':
                     return;
@@ -92,21 +189,50 @@ void ui_run(void)
         } else {
             if (ch == 27) {
                 mode = NORMAL_MODE;
-            } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
-                if (length > 0 && cursor_x > 0) {
-                    memmove(&text[cursor_x - 1],
-                            &text[cursor_x],
-                            length - cursor_x + 1);
-                    length--;
-                    cursor_x--;
+            } else if (ch == KEY_LEFT) {
+                if (cursor > 0) {
+                    cursor--;
                 }
-            } else if (ch >= 32 && ch <= 126 && length < MAX_TEXT - 1) {
-                memmove(&text[cursor_x + 1],
-                        &text[cursor_x],
-                        length - cursor_x + 1);
-                text[cursor_x] = (char)ch;
+            } else if (ch == KEY_RIGHT) {
+                if (cursor < length) {
+                    cursor++;
+                }
+            } else if (ch == KEY_UP || ch == KEY_DOWN) {
+                size_t target_line = cursor_line;
+
+                if (ch == KEY_UP && target_line > 0) {
+                    target_line--;
+                } else if (ch == KEY_DOWN) {
+                    target_line++;
+                }
+
+                cursor = position_to_offset(
+                    text, length, target_line, cursor_column);
+            } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+                if (cursor > 0) {
+                    memmove(&text[cursor - 1],
+                            &text[cursor],
+                            length - cursor + 1);
+                    cursor--;
+                    length--;
+                }
+            } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+                if (length < MAX_TEXT - 1) {
+                    memmove(&text[cursor + 1],
+                            &text[cursor],
+                            length - cursor + 1);
+                    text[cursor] = '\n';
+                    cursor++;
+                    length++;
+                }
+            } else if (ch >= 32 && ch <= 126 &&
+                       length < MAX_TEXT - 1) {
+                memmove(&text[cursor + 1],
+                        &text[cursor],
+                        length - cursor + 1);
+                text[cursor] = (char)ch;
+                cursor++;
                 length++;
-                cursor_x++;
             }
         }
     }
