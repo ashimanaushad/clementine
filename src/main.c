@@ -1,9 +1,17 @@
 #include <stdio.h>
 
+#include "ui.h"
+
 int main(void)
 {
-    printf("Welcome to Clementine!\n");
-    printf("Build system is working.\n");
+    if (ui_init() != 0) {
+        fprintf(stderr, "Error: Failed to initialize terminal UI.\n");
+        return 1;
+    }
+
+    ui_run();
+
+    ui_shutdown();
 
     return 0;
 }
