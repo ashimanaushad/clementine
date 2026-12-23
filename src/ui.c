@@ -1,7 +1,11 @@
+
 #include <locale.h>
 #include <ncurses.h>
+#include <string.h>
 
 #include "ui.h"
+
+#define MAX_TEXT 4096
 
 typedef enum {
     NORMAL_MODE,
@@ -19,6 +23,7 @@ int ui_init(void)
     cbreak();
     noecho();
     keypad(stdscr, TRUE);
+    curs_set(1);
 
     return 0;
 }
@@ -31,37 +36,79 @@ void ui_shutdown(void)
 void ui_run(void)
 {
     EditorMode mode = NORMAL_MODE;
+    char text[MAX_TEXT] = "";
+    size_t length = 0;
+    int cursor_y = 3;
+    int cursor_x = 0;
     int ch;
+    int max_y;
+    int max_x;
 
     while (1) {
+        getmaxyx(stdscr, max_y, max_x);
+
         clear();
 
         mvprintw(0, 0, "Welcome to Clementine!");
 
-        if (mode == NORMAL_MODE) {
-            mvprintw(2, 0, "-- NORMAL MODE --");
-            mvprintw(4, 0, "Press i to enter Insert mode.");
-            mvprintw(5, 0, "Press q to quit.");
-        } else {
-            mvprintw(2, 0, "-- INSERT MODE --");
-            mvprintw(4, 0, "Insert mode active.");
-            mvprintw(5, 0, "Press ESC to return to Normal mode.");
-        }
+        mvprintw(1, 0, "%s",
+                 mode == NORMAL_MODE
+                     ? "-- NORMAL MODE --"
+                     : "-- INSERT MODE --");
 
+        mvaddnstr(3, 0, text, max_x - 1);
+
+        mvprintw(max_y - 1, 0,
+                 "Length: %zu | i: Insert | Esc: Normal | q: Quit",
+                 length);
+
+        move(cursor_y, cursor_x);
         refresh();
 
         ch = getch();
 
         if (mode == NORMAL_MODE) {
-            if (ch == 'i' || ch == 'I') {
-                mode = INSERT_MODE;
-            } else if (ch == 'q' || ch == 'Q') {
-                break;
+            switch (ch) {
+                case 'i':
+                    mode = INSERT_MODE;
+                    break;
+
+                case 'h':
+                    if (cursor_x > 0)
+                        cursor_x--;
+                    break;
+
+                case 'l':
+                    if (cursor_x < (int)length && cursor_x < max_x - 1)
+                        cursor_x++;
+                    break;
+
+                case 'q':
+                    return;
+
+                default:
+                    break;
             }
         } else {
             if (ch == 27) {
                 mode = NORMAL_MODE;
+            } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+                if (length > 0 && cursor_x > 0) {
+                    memmove(&text[cursor_x - 1],
+                            &text[cursor_x],
+                            length - cursor_x + 1);
+                    length--;
+                    cursor_x--;
+                }
+            } else if (ch >= 32 && ch <= 126 && length < MAX_TEXT - 1) {
+                memmove(&text[cursor_x + 1],
+                        &text[cursor_x],
+                        length - cursor_x + 1);
+                text[cursor_x] = (char)ch;
+                length++;
+                cursor_x++;
             }
         }
     }
 }
+
