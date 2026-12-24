@@ -4,13 +4,18 @@
 #include <string.h>
 #include <stddef.h>
 
+#include <locale.h>
+#include <signal.h>
 #include "ui.h"
 
+extern volatile sig_atomic_t interrupted;
 #define MAX_TEXT 4096
+#define MAX_COMMAND 64
 
 typedef enum {
     NORMAL_MODE,
-    INSERT_MODE
+    INSERT_MODE,
+    COMMAND_MODE
 } EditorMode;
 
 /* Convert cursor offset into line and column. */
@@ -114,6 +119,7 @@ static size_t move_vertical(const char *text, size_t length,
     return target_start + current_column;
 }
 
+/* Initialize terminal. */
 int ui_init(void)
 {
     setlocale(LC_ALL, "");
@@ -130,26 +136,30 @@ int ui_init(void)
     return 0;
 }
 
+/* Restore terminal. */
 void ui_shutdown(void)
 {
     endwin();
 }
 
+/* Main TUI loop. */
 void ui_run(void)
 {
     EditorMode mode = NORMAL_MODE;
 
     char text[MAX_TEXT] = "";
+    char command[MAX_COMMAND] = "";
 
     size_t length = 0;
     size_t cursor = 0;
     size_t view_top = 0;
+    size_t command_length = 0;
 
     int ch;
     int max_y;
     int max_x;
 
-    while (1) {
+    while (!interrupted) {
         size_t cursor_line;
         size_t cursor_column;
 
@@ -182,10 +192,14 @@ void ui_run(void)
 
         mvprintw(0, 0, "Welcome to Clementine!");
 
-        mvprintw(1, 0, "%s",
-                 mode == NORMAL_MODE
-                     ? "-- NORMAL MODE --"
-                     : "-- INSERT MODE --");
+        /* Display current mode. */
+        if (mode == NORMAL_MODE) {
+            mvprintw(1, 0, "-- NORMAL MODE --");
+        } else if (mode == INSERT_MODE) {
+            mvprintw(1, 0, "-- INSERT MODE --");
+        } else {
+            mvprintw(1, 0, "-- COMMAND MODE --");
+        }
 
         /* Render document. */
         size_t line = 0;
@@ -208,18 +222,26 @@ void ui_run(void)
             }
         }
 
-        /* Status bar. */
-        mvprintw(max_y - 1, 0,
-                 "Length: %zu | i: Insert | Esc: Normal | q: Quit",
-                 length);
+        /* Display status or command line. */
+        if (mode == COMMAND_MODE) {
+            mvprintw(max_y - 1, 0, ":%s", command);
+        } else {
+            mvprintw(max_y - 1, 0,
+                     "Length: %zu | i: Insert | Esc: Normal | : Command | q: Quit (mock)",
+                     length);
+        }
 
         /* Position cursor on screen. */
-        int screen_y = 3 + (int)(cursor_line - view_top);
-        int screen_x = (int)cursor_column;
+        if (mode == COMMAND_MODE) {
+            move(max_y - 1, (int)command_length + 1);
+        } else {
+            int screen_y = 3 + (int)(cursor_line - view_top);
+            int screen_x = (int)cursor_column;
 
-        if (screen_y >= 3 && screen_y < max_y - 1 &&
-            screen_x >= 0 && screen_x < max_x) {
-            move(screen_y, screen_x);
+            if (screen_y >= 3 && screen_y < max_y - 1 &&
+                screen_x >= 0 && screen_x < max_x) {
+                move(screen_y, screen_x);
+            }
         }
 
         refresh();
@@ -231,6 +253,12 @@ void ui_run(void)
             switch (ch) {
                 case 'i':
                     mode = INSERT_MODE;
+                    break;
+
+                case ':':
+                    mode = COMMAND_MODE;
+                    command_length = 0;
+                    command[0] = '\0';
                     break;
 
                 case 'h':
@@ -266,12 +294,11 @@ void ui_run(void)
         }
 
         /* INSERT MODE */
-        else {
+        else if (mode == INSERT_MODE) {
             if (ch == 27) {
                 mode = NORMAL_MODE;
             }
 
-            /* Arrow key navigation. */
             else if (ch == KEY_LEFT) {
                 if (cursor > 0) {
                     cursor--;
@@ -336,6 +363,43 @@ void ui_run(void)
                 length++;
             }
         }
+
+        /* COMMAND MODE */
+        else if (mode == COMMAND_MODE) {
+            if (ch == 27) {
+                mode = NORMAL_MODE;
+                command_length = 0;
+                command[0] = '\0';
+            }
+
+            /* Backspace in command line. */
+            else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+                if (command_length > 0) {
+                    command_length--;
+                    command[command_length] = '\0';
+                }
+            }
+
+            /* Execute command. */
+            else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+                if (strcmp(command, "q") == 0 ||
+                    strcmp(command, "q!") == 0) {
+                    return;
+                }
+
+                /* Unknown command: return to normal mode. */
+                command_length = 0;
+                command[0] = '\0';
+                mode = NORMAL_MODE;
+            }
+
+            /* Type command characters. */
+            else if (ch >= 32 && ch <= 126 &&
+                     command_length < sizeof(command) - 1) {
+
+                command[command_length++] = (char)ch;
+                command[command_length] = '\0';
+            }
+        }
     }
 }
-
