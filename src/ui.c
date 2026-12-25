@@ -255,7 +255,7 @@ void ui_run(void)
         getmaxyx(stdscr, max_y, max_x);
 
         if (max_y < 5 || max_x < 2) {
-            clear();
+            erase();
             mvprintw(0, 0, "Terminal too small. Resize it.");
             refresh();
 
@@ -281,7 +281,7 @@ void ui_run(void)
             view_top = cursor_line - visible_rows + 1;
         }
 
-        clear();
+        erase();
 
         mvprintw(0, 0, "Welcome to Clementine!");
 
