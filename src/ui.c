@@ -1,14 +1,14 @@
 
 #include <locale.h>
 #include <ncurses.h>
-#include <string.h>
-#include <stddef.h>
-
-#include <locale.h>
 #include <signal.h>
+#include <stddef.h>
+#include <string.h>
+
 #include "ui.h"
 
 extern volatile sig_atomic_t interrupted;
+
 #define MAX_TEXT 4096
 #define MAX_COMMAND 64
 
@@ -128,10 +128,25 @@ int ui_init(void)
         return -1;
     }
 
-    cbreak();
-    noecho();
-    keypad(stdscr, TRUE);
-    curs_set(1);
+    if (cbreak() == ERR) {
+        endwin();
+        return -1;
+    }
+
+    if (noecho() == ERR) {
+        endwin();
+        return -1;
+    }
+
+    if (keypad(stdscr, TRUE) == ERR) {
+        endwin();
+        return -1;
+    }
+
+    /* Cursor visibility is optional on some terminals. */
+    if (curs_set(1) == ERR) {
+        /* Continue without changing cursor visibility. */
+    }
 
     return 0;
 }
@@ -169,7 +184,13 @@ void ui_run(void)
             clear();
             mvprintw(0, 0, "Terminal too small. Resize it.");
             refresh();
-            getch();
+
+            ch = getch();
+
+            if (ch == KEY_RESIZE) {
+                clearok(stdscr, TRUE);
+            }
+
             continue;
         }
 
@@ -247,6 +268,12 @@ void ui_run(void)
         refresh();
 
         ch = getch();
+
+        /* Handle terminal resize. */
+        if (ch == KEY_RESIZE) {
+            clearok(stdscr, TRUE);
+            continue;
+        }
 
         /* NORMAL MODE */
         if (mode == NORMAL_MODE) {

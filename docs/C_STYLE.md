@@ -38,3 +38,65 @@
 - Use meaningful commit messages.
 - Do not commit generated build files.
 - Work on assigned feature branches.
+## 8. Logging
+- Reusable modules must not print debug messages directly.
+- Error information should be returned to the caller.
+- Diagnostic messages should use stderr.
+- Do not write debug output to the active ncurses screen.
+- Debug logging must be disabled by default.
+
+
+## 9. Debugging and Testing
+
+### Debug Build
+Build the project with debugging symbols and without optimization:
+
+```bash
+make debug
+```
+
+### GDB
+Run the application using GDB:
+
+```bash
+gdb ./build/clementine
+```
+
+Useful GDB commands:
+- `break main` - Set a breakpoint at main.
+- `run` - Start the application.
+- `next` - Execute the next line.
+- `step` - Step into a function.
+- `continue` - Continue execution.
+- `backtrace` - Display the call stack.
+- `quit` - Exit GDB.
+
+### AddressSanitizer and UndefinedBehaviorSanitizer
+
+Build with sanitizers enabled:
+
+```bash
+make sanitize
+```
+
+Run the smoke test:
+
+```bash
+make test
+```
+
+Sanitizers help detect memory errors and undefined behaviour during execution.
+
+### Automated Tests
+
+Run the project's smoke tests:
+
+```bash
+make test
+```
+
+Clean generated build files:
+
+```bash
+make clean
+```
