@@ -53,7 +53,8 @@ Build the project with debugging symbols and without optimization:
 
 ```bash
 make debug
-```
+Run the AddressSanitizer and UndefinedBehaviorSanitizer build and test:
+`make sanitize && make test````
 
 ### GDB
 Run the application using GDB:
@@ -100,3 +101,20 @@ Clean generated build files:
 ```bash
 make clean
 ```
+
+## Testing Commands
+
+Run a clean build:
+`make clean && make`
+
+Run the smoke test:
+`make test`
+
+Run the smoke test directly:
+`./tests/smoke_test.py`
+
+Run the debug build:
+`make debug`
+
+Run the AddressSanitizer and UndefinedBehaviorSanitizer build and test:
+`make sanitize && make test`
