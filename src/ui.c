@@ -11,13 +11,85 @@ extern volatile sig_atomic_t interrupted;
 
 #define MAX_TEXT 4096
 #define MAX_COMMAND 64
-
 typedef enum {
     NORMAL_MODE,
     INSERT_MODE,
     COMMAND_MODE
 } EditorMode;
+typedef enum {
+    EVENT_NONE,
+    EVENT_CHARACTER,
+    EVENT_ESCAPE,
+    EVENT_ENTER,
+    EVENT_BACKSPACE,
+    EVENT_LEFT,
+    EVENT_RIGHT,
+    EVENT_UP,
+    EVENT_DOWN,
+    EVENT_RESIZE
+} InputEventType;
 
+typedef struct {
+    InputEventType type;
+    int character;
+} InputEvent;
+/* Read a key and convert it into a normalized input event. */
+static InputEvent read_input_event(void)
+{
+    InputEvent event = { EVENT_NONE, 0 };
+    int ch = getch();
+
+    switch (ch) {
+        case KEY_RESIZE:
+            event.type = EVENT_RESIZE;
+            break;
+
+        case 27:
+            event.type = EVENT_ESCAPE;
+            break;
+
+        case '\n':
+        case '\r':
+        case KEY_ENTER:
+            event.type = EVENT_ENTER;
+            break;
+
+        case KEY_BACKSPACE:
+        case 127:
+        case 8:
+            event.type = EVENT_BACKSPACE;
+            break;
+
+        case KEY_LEFT:
+            event.type = EVENT_LEFT;
+            break;
+
+        case KEY_RIGHT:
+            event.type = EVENT_RIGHT;
+            break;
+
+        case KEY_UP:
+            event.type = EVENT_UP;
+            break;
+
+        case KEY_DOWN:
+            event.type = EVENT_DOWN;
+            break;
+
+        case ERR:
+            event.type = EVENT_NONE;
+            break;
+
+        default:
+            if (ch >= 0 && ch <= 255) {
+                event.type = EVENT_CHARACTER;
+                event.character = ch;
+            }
+            break;
+    }
+
+    return event;
+}
 /* Convert cursor offset into line and column. */
 static void offset_to_position(const char *text, size_t offset,
                                size_t *line, size_t *column)
@@ -157,6 +229,8 @@ void ui_shutdown(void)
     endwin();
 }
 
+
+
 /* Main TUI loop. */
 void ui_run(void)
 {
@@ -170,7 +244,7 @@ void ui_run(void)
     size_t view_top = 0;
     size_t command_length = 0;
 
-    int ch;
+    InputEvent event;
     int max_y;
     int max_x;
 
@@ -185,9 +259,9 @@ void ui_run(void)
             mvprintw(0, 0, "Terminal too small. Resize it.");
             refresh();
 
-            ch = getch();
+            event = read_input_event();
 
-            if (ch == KEY_RESIZE) {
+            if (event.type == EVENT_RESIZE) {
                 clearok(stdscr, TRUE);
             }
 
@@ -197,10 +271,8 @@ void ui_run(void)
         offset_to_position(text, cursor,
                            &cursor_line, &cursor_column);
 
-        /* Calculate visible document area. */
         size_t visible_rows = (size_t)(max_y - 4);
 
-        /* Keep cursor visible while scrolling. */
         if (cursor_line < view_top) {
             view_top = cursor_line;
         }
@@ -213,7 +285,6 @@ void ui_run(void)
 
         mvprintw(0, 0, "Welcome to Clementine!");
 
-        /* Display current mode. */
         if (mode == NORMAL_MODE) {
             mvprintw(1, 0, "-- NORMAL MODE --");
         } else if (mode == INSERT_MODE) {
@@ -222,7 +293,6 @@ void ui_run(void)
             mvprintw(1, 0, "-- COMMAND MODE --");
         }
 
-        /* Render document. */
         size_t line = 0;
         size_t column = 0;
 
@@ -243,7 +313,6 @@ void ui_run(void)
             }
         }
 
-        /* Display status or command line. */
         if (mode == COMMAND_MODE) {
             mvprintw(max_y - 1, 0, ":%s", command);
         } else {
@@ -252,7 +321,6 @@ void ui_run(void)
                      length);
         }
 
-        /* Position cursor on screen. */
         if (mode == COMMAND_MODE) {
             move(max_y - 1, (int)command_length + 1);
         } else {
@@ -267,91 +335,91 @@ void ui_run(void)
 
         refresh();
 
-        ch = getch();
+        event = read_input_event();
 
-        /* Handle terminal resize. */
-        if (ch == KEY_RESIZE) {
+        if (event.type == EVENT_RESIZE) {
             clearok(stdscr, TRUE);
             continue;
         }
 
         /* NORMAL MODE */
         if (mode == NORMAL_MODE) {
-            switch (ch) {
-                case 'i':
-                    mode = INSERT_MODE;
-                    break;
+            if (event.type == EVENT_CHARACTER) {
+                switch (event.character) {
+                    case 'i':
+                        mode = INSERT_MODE;
+                        break;
 
-                case ':':
-                    mode = COMMAND_MODE;
-                    command_length = 0;
-                    command[0] = '\0';
-                    break;
+                    case ':':
+                        mode = COMMAND_MODE;
+                        command_length = 0;
+                        command[0] = '\0';
+                        break;
 
-                case 'h':
-                    if (cursor > 0 && text[cursor - 1] != '\n') {
-                        cursor--;
-                    }
-                    break;
+                    case 'h':
+                        if (cursor > 0 && text[cursor - 1] != '\n') {
+                            cursor--;
+                        }
+                        break;
 
-                case 'l':
-                    if (cursor < length && text[cursor] != '\n') {
-                        cursor++;
-                    }
-                    break;
+                    case 'l':
+                        if (cursor < length && text[cursor] != '\n') {
+                            cursor++;
+                        }
+                        break;
 
-                case 'j':
-                    cursor = move_vertical(
-                        text, length, cursor_line,
-                        cursor_column, 1);
-                    break;
+                    case 'j':
+                        cursor = move_vertical(
+                            text, length, cursor_line,
+                            cursor_column, 1);
+                        break;
 
-                case 'k':
-                    cursor = move_vertical(
-                        text, length, cursor_line,
-                        cursor_column, -1);
-                    break;
+                    case 'k':
+                        cursor = move_vertical(
+                            text, length, cursor_line,
+                            cursor_column, -1);
+                        break;
 
-                case 'q':
-                    return;
+                    case 'q':
+                        return;
 
-                default:
-                    break;
+                    default:
+                        break;
+                }
             }
         }
 
         /* INSERT MODE */
         else if (mode == INSERT_MODE) {
-            if (ch == 27) {
+            if (event.type == EVENT_ESCAPE) {
                 mode = NORMAL_MODE;
             }
 
-            else if (ch == KEY_LEFT) {
+            else if (event.type == EVENT_LEFT) {
                 if (cursor > 0) {
                     cursor--;
                 }
             }
 
-            else if (ch == KEY_RIGHT) {
+            else if (event.type == EVENT_RIGHT) {
                 if (cursor < length) {
                     cursor++;
                 }
             }
 
-            else if (ch == KEY_UP) {
+            else if (event.type == EVENT_UP) {
                 cursor = move_vertical(
                     text, length, cursor_line,
                     cursor_column, -1);
             }
 
-            else if (ch == KEY_DOWN) {
+            else if (event.type == EVENT_DOWN) {
                 cursor = move_vertical(
                     text, length, cursor_line,
                     cursor_column, 1);
             }
 
-            /* Backspace. */
-            else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+            else if (event.type == EVENT_BACKSPACE) {
                 if (cursor > 0) {
                     memmove(&text[cursor - 1],
                             &text[cursor],
@@ -362,30 +430,28 @@ void ui_run(void)
                 }
             }
 
-            /* Enter key. */
-            else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            else if (event.type == EVENT_ENTER) {
                 if (length < MAX_TEXT - 1) {
                     memmove(&text[cursor + 1],
                             &text[cursor],
                             length - cursor + 1);
 
                     text[cursor] = '\n';
-
                     cursor++;
                     length++;
                 }
             }
 
-            /* Printable ASCII characters. */
-            else if (ch >= 32 && ch <= 126 &&
+            else if (event.type == EVENT_CHARACTER &&
+                     event.character >= 32 &&
+                     event.character <= 126 &&
                      length < MAX_TEXT - 1) {
 
                 memmove(&text[cursor + 1],
                         &text[cursor],
                         length - cursor + 1);
 
-                text[cursor] = (char)ch;
-
+                text[cursor] = (char)event.character;
                 cursor++;
                 length++;
             }
@@ -393,38 +459,38 @@ void ui_run(void)
 
         /* COMMAND MODE */
         else if (mode == COMMAND_MODE) {
-            if (ch == 27) {
+            if (event.type == EVENT_ESCAPE) {
                 mode = NORMAL_MODE;
                 command_length = 0;
                 command[0] = '\0';
             }
 
-            /* Backspace in command line. */
-            else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+            else if (event.type == EVENT_BACKSPACE) {
                 if (command_length > 0) {
                     command_length--;
                     command[command_length] = '\0';
                 }
             }
 
-            /* Execute command. */
-            else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            else if (event.type == EVENT_ENTER) {
                 if (strcmp(command, "q") == 0 ||
                     strcmp(command, "q!") == 0) {
                     return;
                 }
 
-                /* Unknown command: return to normal mode. */
                 command_length = 0;
                 command[0] = '\0';
                 mode = NORMAL_MODE;
             }
 
-            /* Type command characters. */
-            else if (ch >= 32 && ch <= 126 &&
+            else if (event.type == EVENT_CHARACTER &&
+                     event.character >= 32 &&
+                     event.character <= 126 &&
                      command_length < sizeof(command) - 1) {
 
-                command[command_length++] = (char)ch;
+                command[command_length++] =
+                    (char)event.character;
+
                 command[command_length] = '\0';
             }
         }
