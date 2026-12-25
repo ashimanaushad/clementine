@@ -316,8 +316,8 @@ void ui_run(void)
         if (mode == COMMAND_MODE) {
             mvprintw(max_y - 1, 0, ":%s", command);
        } else {
-    mvprintw(max_y - 1, 0, "Length: %zu | %s",
-             length, status_message);
+           mvprintw(max_y - 1, 0, "Length: %zu | MOCK - NOT SAVED | %s",
+         length, status_message);
 }
 
         if (mode == COMMAND_MODE) {
