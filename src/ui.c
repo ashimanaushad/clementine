@@ -1,4 +1,4 @@
-
+#include<stdio.h>
 #include <locale.h>
 #include <ncurses.h>
 #include <signal.h>
@@ -238,7 +238,7 @@ void ui_run(void)
 
     char text[MAX_TEXT] = "";
     char command[MAX_COMMAND] = "";
-
+    char status_message[128] = "Welcome to Clementine!";
     size_t length = 0;
     size_t cursor = 0;
     size_t view_top = 0;
@@ -315,11 +315,10 @@ void ui_run(void)
 
         if (mode == COMMAND_MODE) {
             mvprintw(max_y - 1, 0, ":%s", command);
-        } else {
-            mvprintw(max_y - 1, 0,
-                     "Length: %zu | i: Insert | Esc: Normal | : Command | q: Quit (mock)",
-                     length);
-        }
+       } else {
+    mvprintw(max_y - 1, 0, "Length: %zu | %s",
+             length, status_message);
+}
 
         if (mode == COMMAND_MODE) {
             move(max_y - 1, (int)command_length + 1);
@@ -347,8 +346,10 @@ void ui_run(void)
             if (event.type == EVENT_CHARACTER) {
                 switch (event.character) {
                     case 'i':
-                        mode = INSERT_MODE;
-                        break;
+    mode = INSERT_MODE;
+    snprintf(status_message, sizeof(status_message),
+             "INSERT mode - type text");
+    break;
 
                     case ':':
                         mode = COMMAND_MODE;
@@ -392,8 +393,10 @@ void ui_run(void)
         /* INSERT MODE */
         else if (mode == INSERT_MODE) {
             if (event.type == EVENT_ESCAPE) {
-                mode = NORMAL_MODE;
-            }
+    mode = NORMAL_MODE;
+    snprintf(status_message, sizeof(status_message),
+             "NORMAL mode");
+}
 
             else if (event.type == EVENT_LEFT) {
                 if (cursor > 0) {
@@ -477,7 +480,8 @@ void ui_run(void)
                     strcmp(command, "q!") == 0) {
                     return;
                 }
-
+		snprintf(status_message, sizeof(status_message),
+                         "Error: Unknown command");
                 command_length = 0;
                 command[0] = '\0';
                 mode = NORMAL_MODE;
