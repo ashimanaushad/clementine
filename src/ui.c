@@ -1,4 +1,4 @@
-#include<stdio.h>
+#include <stdio.h>
 #include <locale.h>
 #include <ncurses.h>
 #include <signal.h>
@@ -11,13 +11,16 @@ extern volatile sig_atomic_t interrupted;
 
 #define MAX_TEXT 4096
 #define MAX_COMMAND 64
+
 typedef enum {
     NORMAL_MODE,
     INSERT_MODE,
     COMMAND_MODE
 } EditorMode;
+
 typedef enum {
     EVENT_NONE,
+    EVENT_QUIT,
     EVENT_CHARACTER,
     EVENT_ESCAPE,
     EVENT_ENTER,
@@ -33,6 +36,7 @@ typedef struct {
     InputEventType type;
     int character;
 } InputEvent;
+
 /* Read a key and convert it into a normalized input event. */
 static InputEvent read_input_event(void)
 {
@@ -90,6 +94,7 @@ static InputEvent read_input_event(void)
 
     return event;
 }
+
 /* Convert cursor offset into line and column. */
 static void offset_to_position(const char *text, size_t offset,
                                size_t *line, size_t *column)
@@ -229,8 +234,6 @@ void ui_shutdown(void)
     endwin();
 }
 
-
-
 /* Main TUI loop. */
 void ui_run(void)
 {
@@ -281,7 +284,17 @@ void ui_run(void)
             view_top = cursor_line - visible_rows + 1;
         }
 
-        erase();
+                /* Clear only the rows that will be redrawn. */
+        move(0, 0);
+        clrtoeol();
+
+        move(1, 0);
+        clrtoeol();
+
+        for (int row = 3; row < max_y; row++) {
+            move(row, 0);
+            clrtoeol();
+        }
 
         mvprintw(0, 0, "Welcome to Clementine!");
 
@@ -315,10 +328,11 @@ void ui_run(void)
 
         if (mode == COMMAND_MODE) {
             mvprintw(max_y - 1, 0, ":%s", command);
-       } else {
-           mvprintw(max_y - 1, 0, "Length: %zu | MOCK - NOT SAVED | %s",
-         length, status_message);
-}
+        } else {
+            mvprintw(max_y - 1, 0,
+                     "Length: %zu | MOCK - NOT SAVED | %s",
+                     length, status_message);
+        }
 
         if (mode == COMMAND_MODE) {
             move(max_y - 1, (int)command_length + 1);
@@ -343,13 +357,22 @@ void ui_run(void)
 
         /* NORMAL MODE */
         if (mode == NORMAL_MODE) {
+            if (event.type == EVENT_CHARACTER &&
+                event.character == 'q') {
+                event.type = EVENT_QUIT;
+            }
+
+            if (event.type == EVENT_QUIT) {
+                return;
+            }
+
             if (event.type == EVENT_CHARACTER) {
                 switch (event.character) {
                     case 'i':
-    mode = INSERT_MODE;
-    snprintf(status_message, sizeof(status_message),
-             "INSERT mode - type text");
-    break;
+                        mode = INSERT_MODE;
+                        snprintf(status_message, sizeof(status_message),
+                                 "INSERT mode - type text");
+                        break;
 
                     case ':':
                         mode = COMMAND_MODE;
@@ -381,9 +404,6 @@ void ui_run(void)
                             cursor_column, -1);
                         break;
 
-                    case 'q':
-                        return;
-
                     default:
                         break;
                 }
@@ -393,10 +413,10 @@ void ui_run(void)
         /* INSERT MODE */
         else if (mode == INSERT_MODE) {
             if (event.type == EVENT_ESCAPE) {
-    mode = NORMAL_MODE;
-    snprintf(status_message, sizeof(status_message),
-             "NORMAL mode");
-}
+                mode = NORMAL_MODE;
+                snprintf(status_message, sizeof(status_message),
+                         "NORMAL mode");
+            }
 
             else if (event.type == EVENT_LEFT) {
                 if (cursor > 0) {
@@ -480,7 +500,8 @@ void ui_run(void)
                     strcmp(command, "q!") == 0) {
                     return;
                 }
-		snprintf(status_message, sizeof(status_message),
+
+                snprintf(status_message, sizeof(status_message),
                          "Error: Unknown command");
                 command_length = 0;
                 command[0] = '\0';
