@@ -47,15 +47,12 @@
 
 
 ## 9. Debugging and Testing
-
 ### Debug Build
 Build the project with debugging symbols and without optimization:
 
 ```bash
 make debug
-Run the AddressSanitizer and UndefinedBehaviorSanitizer build and test:
-`make sanitize && make test````
-
+```
 ### GDB
 Run the application using GDB:
 
@@ -115,6 +112,6 @@ Run the smoke test directly:
 
 Run the debug build:
 `make debug`
-
+````
 Run the AddressSanitizer and UndefinedBehaviorSanitizer build and test:
 `make sanitize && make test`
