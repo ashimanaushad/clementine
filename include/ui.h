@@ -1,22 +1,38 @@
-#ifndef UI_H
-#define UI_H
+#ifndef CLEMENTINE_UI_H
+#define CLEMENTINE_UI_H
+
+typedef enum {
+    UI_OK = 0,
+    UI_ERR_ARGUMENT,
+    UI_ERR_LOCALE,
+    UI_ERR_TERMINAL_INIT,
+    UI_ERR_TERMINAL_INPUT,
+    UI_ERR_TERMINAL_RENDER,
+    UI_ERR_TERMINAL_SHUTDOWN,
+    UI_ERR_STATE
+} UiResult;
 
 /*
- * Initializes the terminal UI.
- * Returns 0 on success, -1 on failure.
+ * Starts the terminal UI and acquires ncurses terminal state.
+ * Ownership: no pointers are accepted or returned. The UI module owns the
+ * ncurses state until ui_shutdown() is called.
+ * Returns UI_OK on success. On failure, any initialized terminal state is
+ * cleaned up before an error result is returned.
  */
-int ui_init(void);
+UiResult ui_init(void);
 
 /*
- * Restores the terminal to its previous state.
- * Does not allocate or transfer ownership of memory.
+ * Restores terminal state acquired by ui_init().
+ * Ownership: no pointers are accepted or returned. Safe to call more than
+ * once; the first call releases the UI module's terminal state.
  */
-void ui_shutdown(void);
+UiResult ui_shutdown(void);
 
 /*
- * Runs the main TUI event loop.
- * Uses internally managed buffers.
+ * Runs the main TUI event loop using internally owned, fixed-size buffers.
+ * Requires a successful ui_init() call. Returns UI_OK on normal quit or
+ * SIGINT, and a UI_ERR_* result when input or rendering fails.
  */
-void ui_run(void);
+UiResult ui_run(void);
 
 #endif
