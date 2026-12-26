@@ -1,5 +1,14 @@
 # Memory and Failure-Path Review
 
+## Rope edit transactions
+
+`rope_delete()` and `rope_replace()` build partial edits in a private transaction
+while retaining the original root. Allocation failure rolls back transaction-
+owned nodes and leaves the original bytes and length unchanged. Replacement
+publishes its root only after the inserted text and all joins succeed; it never
+commits a deletion before a possibly failing insertion. Full-document deletion
+uses the canonical empty root and does not allocate.
+
 ## Scope
 
 Current TUI implementation: `src/main.c`, `src/ui.c`, and `include/ui.h`.
