@@ -23,6 +23,9 @@ struct Node {
     size_t left_len;
     size_t height;
     int leaf;
+    Node *tx_next;
+    int tx_mark;
+    int tx_owned;
 };
 
 struct Rope {
@@ -154,6 +157,9 @@ static Node *build(const unsigned char **p, size_t *rem,
         node->left_len = 0;
         node->height = 1;
         node->leaf = 1;
+        node->tx_next = NULL;
+        node->tx_mark = 0;
+        node->tx_owned = 0;
         *p += size;
         *rem -= size;
         return node;
@@ -180,7 +186,251 @@ static Node *build(const unsigned char **p, size_t *rem,
     node->len = left->len + right->len;
     node->height = 1 + (left->height > right->height ? left->height : right->height);
     node->leaf = 0;
+    node->tx_next = NULL;
+    node->tx_mark = 0;
+    node->tx_owned = 0;
     return node;
+}
+
+typedef struct {
+    Node *nodes;
+} InsertTxn;
+
+static Node *txn_node(InsertTxn *txn)
+{
+    Node *node = ra(sizeof(*node));
+    if (node != NULL) {
+        memset(node, 0, sizeof(*node));
+        node->tx_next = txn->nodes;
+        node->tx_owned = 1;
+        txn->nodes = node;
+    }
+    return node;
+}
+
+static Node *txn_leaf(InsertTxn *txn, const unsigned char *text, size_t len)
+{
+    Node *node = txn_node(txn);
+    if (node == NULL) return NULL;
+    node->data = ra(len);
+    if (node->data == NULL) return NULL;
+    memcpy(node->data, text, len);
+    node->len = len;
+    node->height = 1;
+    node->leaf = 1;
+    return node;
+}
+
+static Node *txn_internal(InsertTxn *txn, Node *left, Node *right)
+{
+    Node *node = txn_node(txn);
+    if (node == NULL) return NULL;
+    node->l = left;
+    node->r = right;
+    node->left_len = left->len;
+    node->len = left->len + right->len;
+    node->height = 1 + (left->height > right->height ? left->height : right->height);
+    return node;
+}
+
+static void txn_rollback(InsertTxn *txn)
+{
+    Node *node = txn->nodes;
+    while (node != NULL) {
+        Node *next = node->tx_next;
+        if (node->leaf) free(node->data);
+        free(node);
+        node = next;
+    }
+    txn->nodes = NULL;
+}
+
+static void mark_tree(Node *node)
+{
+    if (node == NULL) return;
+    node->tx_mark = 1;
+    if (!node->leaf) {
+        mark_tree(node->l);
+        mark_tree(node->r);
+    }
+}
+
+static void clear_tree_marks(Node *node)
+{
+    if (node == NULL) return;
+    node->tx_mark = 0;
+    if (!node->leaf) {
+        clear_tree_marks(node->l);
+        clear_tree_marks(node->r);
+    }
+}
+
+static void txn_commit(InsertTxn *txn, Node *root)
+{
+    mark_tree(root);
+    Node *node = txn->nodes;
+    while (node != NULL) {
+        Node *next = node->tx_next;
+        if (!node->tx_mark) {
+            if (node->leaf) free(node->data);
+            free(node);
+        } else {
+            node->tx_next = NULL;
+            node->tx_owned = 0;
+            node->tx_mark = 0;
+        }
+        node = next;
+    }
+    txn->nodes = NULL;
+}
+
+static void destroy_unshared(Node *root)
+{
+    Node *stack[STACK_CAP];
+    size_t top = 0;
+    if (root != NULL) stack[top++] = root;
+    while (top != 0) {
+        Node *node = stack[--top];
+        if (node->tx_mark) continue;
+        if (node->leaf) free(node->data);
+        else {
+            stack[top++] = node->r;
+            stack[top++] = node->l;
+        }
+        free(node);
+    }
+}
+
+static Node *build_txn(InsertTxn *txn, const unsigned char **p,
+                       size_t *rem, size_t count)
+{
+    if (count == 1) {
+        size_t size = chunk(*p, *rem);
+        Node *leaf = txn_leaf(txn, *p, size);
+        if (leaf == NULL) return NULL;
+        *p += size;
+        *rem -= size;
+        return leaf;
+    }
+    Node *left = build_txn(txn, p, rem, count / 2);
+    if (left == NULL) return NULL;
+    Node *right = build_txn(txn, p, rem, count - count / 2);
+    if (right == NULL) return NULL;
+    return txn_internal(txn, left, right);
+}
+
+static Node *balance(InsertTxn *txn, Node *left, Node *right)
+{
+    if (left->height > right->height + 1) {
+        if (left->l->height >= left->r->height) {
+            Node *new_right = txn_internal(txn, left->r, right);
+            if (new_right == NULL) return NULL;
+            return txn_internal(txn, left->l, new_right);
+        }
+        Node *pivot = left->r;
+        Node *new_left = txn_internal(txn, left->l, pivot->l);
+        if (new_left == NULL) return NULL;
+        Node *new_right = txn_internal(txn, pivot->r, right);
+        if (new_right == NULL) return NULL;
+        return txn_internal(txn, new_left, new_right);
+    }
+    if (right->height > left->height + 1) {
+        if (right->r->height >= right->l->height) {
+            Node *new_left = txn_internal(txn, left, right->l);
+            if (new_left == NULL) return NULL;
+            return txn_internal(txn, new_left, right->r);
+        }
+        Node *pivot = right->l;
+        Node *new_left = txn_internal(txn, left, pivot->l);
+        if (new_left == NULL) return NULL;
+        Node *new_right = txn_internal(txn, pivot->r, right->r);
+        if (new_right == NULL) return NULL;
+        return txn_internal(txn, new_left, new_right);
+    }
+    return txn_internal(txn, left, right);
+}
+
+static Node *join(InsertTxn *txn, Node *left, Node *right)
+{
+    if (left == NULL) return right;
+    if (right == NULL) return left;
+    if (left->height > right->height + 1) {
+        Node *tail = join(txn, left->r, right);
+        if (tail == NULL) return NULL;
+        return balance(txn, left->l, tail);
+    }
+    if (right->height > left->height + 1) {
+        Node *head = join(txn, left, right->l);
+        if (head == NULL) return NULL;
+        return balance(txn, head, right->r);
+    }
+    return txn_internal(txn, left, right);
+}
+
+static int split(InsertTxn *txn, Node *node, size_t pos,
+                 Node **left_out, Node **right_out)
+{
+    if (pos == 0) {
+        *left_out = NULL;
+        *right_out = node;
+        return 1;
+    }
+    if (pos == node->len) {
+        *left_out = node;
+        *right_out = NULL;
+        return 1;
+    }
+    if (node->leaf) {
+        *left_out = txn_leaf(txn, (const unsigned char *)node->data, pos);
+        if (*left_out == NULL) return 0;
+        *right_out = txn_leaf(txn, (const unsigned char *)node->data + pos,
+                              node->len - pos);
+        return *right_out != NULL;
+    }
+    if (pos == node->left_len) {
+        *left_out = node->l;
+        *right_out = node->r;
+        return 1;
+    }
+    if (pos < node->left_len) {
+        Node *part_left;
+        Node *part_right;
+        if (!split(txn, node->l, pos, &part_left, &part_right)) return 0;
+        Node *right = join(txn, part_right, node->r);
+        if (right == NULL) return 0;
+        *left_out = part_left;
+        *right_out = right;
+        return 1;
+    }
+    Node *part_left;
+    Node *part_right;
+    if (!split(txn, node->r, pos - node->left_len, &part_left, &part_right)) return 0;
+    Node *left = join(txn, node->l, part_left);
+    if (left == NULL) return 0;
+    *left_out = left;
+    *right_out = part_right;
+    return 1;
+}
+
+static Node *coalesce_path(InsertTxn *txn, Node *node, size_t pos,
+                           const unsigned char *input, size_t input_len)
+{
+    if (node->leaf) {
+        size_t local = pos;
+        unsigned char bytes[ROPE_LEAF_MAX];
+        memcpy(bytes, node->data, local);
+        memcpy(bytes + local, input, input_len);
+        memcpy(bytes + local + input_len, node->data + local, node->len - local);
+        return txn_leaf(txn, bytes, node->len + input_len);
+    }
+    if (pos < node->left_len || (pos == node->left_len && pos != 0)) {
+        Node *left = coalesce_path(txn, node->l, pos, input, input_len);
+        if (left == NULL) return NULL;
+        return txn_internal(txn, left, node->r);
+    }
+    Node *right = coalesce_path(txn, node->r, pos - node->left_len, input, input_len);
+    if (right == NULL) return NULL;
+    return txn_internal(txn, node->l, right);
 }
 
 RopeResult rope_create(Rope **out)
@@ -294,28 +544,50 @@ RopeResult rope_insert(Rope *rope, size_t pos,
     if (!utf8(input, text_length)) return ROPE_ERR_UTF8;
 
     size_t new_length = rope->length + text_length;
-    unsigned char *combined = ra(new_length);
-    if (combined == NULL) return ROPE_ERR_ALLOC;
-    if (copy(rope, 0, pos, (char *)combined) != pos) {
-        free(combined);
-        return ROPE_ERR_RANGE;
-    }
-    memcpy(combined + pos, input, text_length);
-    size_t suffix = rope->length - pos;
-    if (copy(rope, pos, rope->length, (char *)(combined + pos + text_length)) != suffix) {
-        free(combined);
-        return ROPE_ERR_RANGE;
-    }
-    const unsigned char *p = combined;
-    size_t rem = new_length;
-    int ok = 1;
-    Node *new_root = build(&p, &rem, chunks(p, rem), &ok);
-    free(combined);
-    if (!ok) return ROPE_ERR_ALLOC;
+    InsertTxn txn = { NULL };
     Node *old_root = rope->root;
+    Node *new_root = NULL;
+
+    if (old_root == NULL) {
+        const unsigned char *p = input;
+        size_t rem = text_length;
+        new_root = build_txn(&txn, &p, &rem, chunks(p, rem));
+    } else {
+        Node *leaf = old_root;
+        size_t local = pos;
+        while (!leaf->leaf) {
+            if (local < leaf->left_len || (local == leaf->left_len && local != 0)) {
+                leaf = leaf->l;
+            } else {
+                local -= leaf->left_len;
+                leaf = leaf->r;
+            }
+        }
+        if (text_length <= ROPE_LEAF_MAX - leaf->len) {
+            new_root = coalesce_path(&txn, old_root, pos, input, text_length);
+        } else {
+            Node *left;
+            Node *right;
+            if (split(&txn, old_root, pos, &left, &right)) {
+                const unsigned char *p = input;
+                size_t rem = text_length;
+                Node *inserted = build_txn(&txn, &p, &rem, chunks(p, rem));
+                if (inserted != NULL) {
+                    Node *head = join(&txn, left, inserted);
+                    if (head != NULL) new_root = join(&txn, head, right);
+                }
+            }
+        }
+    }
+    if (new_root == NULL) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
     rope->root = new_root;
     rope->length = new_length;
-    destroy_nodes(old_root);
+    txn_commit(&txn, new_root);
+    destroy_unshared(old_root);
+    clear_tree_marks(new_root);
     return ROPE_OK;
 }
 
