@@ -1,42 +1,33 @@
 # Memory and Failure-Path Review
 
 ## Scope
-Person 2 TUI implementation: `src/main.c`, `src/ui.c`, `include/ui.h`.
 
-## Memory Ownership
-- No dynamic memory allocation is currently used.
-- Document and command buffers are fixed-size local arrays inside `ui_run()`.
-- No heap memory ownership is transferred by the UI API.
+Current TUI implementation: `src/main.c`, `src/ui.c`, and `include/ui.h`.
 
-## Buffer Bounds
-- Document insertion checks `length < MAX_TEXT - 1`.
-- Command insertion checks available buffer capacity.
-- Backspace operations check cursor and command lengths before modifying buffers.
-- `memmove()` preserves the document's null terminator.
+## Ownership and buffers
 
-## Failure Handling and Cleanup
-- `main()` checks SIGINT handler setup.
-- `ui_init()` checks terminal initialization operations.
-- If terminal setup fails after `initscr()`, `endwin()` is called.
-- `ui_shutdown()` restores the terminal after the UI loop exits.
-- SIGINT causes the UI loop to exit and normal cleanup to run.
+- The current C application uses no `malloc()`, `calloc()`, `realloc()`, or `free()` calls.
+- `ui_run()` owns fixed-size document, command, and status arrays for the duration of the event loop. Their lengths are tracked separately from capacity and NUL termination.
+- The UI API does not accept or return heap pointers. The UI module owns the ncurses terminal state after successful `ui_init()` and releases it through `ui_shutdown()`.
+- Document insertion checks available capacity; command insertion stops before its terminator slot; backspace and insertion validate cursor/length relationships before moving bytes.
+- Allocation-failure testing is not applicable to these current modules because they do not allocate heap memory.
 
-## Review Conclusion
-The current TUI has no heap allocation, so allocation-failure handling is not applicable. Fixed-buffer bounds and terminal initialization cleanup paths have been reviewed.
+## Checked failures and cleanup
 
-Runtime ncurses drawing and input errors are not comprehensively handled yet.
+- `main()` checks both `sigemptyset()` and `sigaction()` before starting ncurses.
+- `ui_init()` checks locale setup and terminal initialization. If a setup operation fails after `initscr()`, it attempts `endwin()` before returning an error.
+- `curs_set()` is optional because terminals may not support cursor visibility changes.
+- `ui_run()` returns an error when input or rendering operations fail. SIGINT is treated as a normal interrupted exit so the caller can restore the terminal.
+- `ui_shutdown()` reports whether terminal restoration succeeded. The entry point calls it before printing runtime errors.
+- No reusable UI function calls `exit()` or writes debug messages to stdout/stderr.
 
-## Source Audit Findings
+## Runtime terminal operations
 
-- No malloc(), calloc(), realloc(), or free() calls exist in the current TUI.
-- No direct open(), read(), write(), or close() calls exist in the current TUI.
-- sigaction() failure is checked in main().
-- getch() returning ERR is converted to EVENT_NONE.
-- ncurses initialization failures trigger endwin() cleanup.
-- Allocation-failure testing is not applicable because the current TUI does not allocate heap memory.
-- Runtime rendering calls such as refresh(), mvprintw(), and mvaddch() do not currently have comprehensive error handling.
+The event loop checks results from `getch()`, `erase()`, `mvaddnstr()`, `mvaddch()`, `move()`, `refresh()`, and `clearok()`. Drawing is clipped to the available terminal width. A failed input read or render returns a `UiResult` to `main()`; the terminal is restored before the diagnostic is written.
 
-## Remaining Limitations
+## Remaining limits
 
-Runtime ncurses drawing failures are not comprehensively handled.
-This is documented as a limitation rather than silently treated as verified failure handling.
+- The mock editor remains ASCII-only and uses fixed buffers; it is not the future Rope or file API.
+- There are no allocation sites to exercise with allocation-failure injection.
+- The current smoke test covers startup and `:q`, not every ncurses failure. Terminal-library failures that cannot be produced reliably in a PTY are covered by reviewed return paths.
+- Future modules that allocate memory must add deterministic allocation-failure checks alongside their actual allocations. Do not infer those results from this no-heap UI review.
