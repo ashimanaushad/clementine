@@ -228,12 +228,13 @@ Implement incrementally. Do not attempt the entire collaborative editor in one s
 
 ### Phase 2 — Rope integration
 
-- Define the Rope representation and public API.
-- Implement creation, destruction, insertion, deletion, replacement, indexing, and content extraction.
-- Add unit tests for empty text, beginning/end edits, multi-line text, and boundary positions.
-- Ensure memory is released correctly.
+- **P3.1 — API and indexing contract:** finalize byte offsets, ranges, UTF-8/NUL and line-ending behavior, public signatures, errors, limits, ownership, and contract-test expectations. This stage adds the public header and documentation only.
+- **P3.2+ — Rope implementation:** choose and implement the internal representation, balancing, and node operations; add executable unit tests and deterministic allocation-failure checks.
+- **Later integration:** connect Rope operations to the editor buffer and resolve how UTF-8 byte offsets map to cursor columns and terminal display cells.
 
 **Deliverable:** a tested Rope library integrated with the editor buffer.
+
+The current Makefile uses `src/*.c`, which does not include sources nested under `src/rope/`. A later implementation step must explicitly add the Rope source to the application build and provide a Rope-only test target that does not link `-lncursesw`.
 
 ### Phase 3 — Modal editor
 
