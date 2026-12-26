@@ -13,64 +13,88 @@ Use C11. The default build enables `-Wall -Wextra -Wpedantic -Werror`; fix warni
 - Header guards use `CLEMENTINE_<FILE_BASENAME>_H`, for example `CLEMENTINE_UI_H`.
 - Use four spaces for C indentation and keep functions small.
 
+## Ownership and bounded data
+
+- Public headers document pointer ownership, mutability, retention, lifetime, and cleanup responsibility.
+- Inputs are borrowed for the duration of a call unless a contract explicitly transfers ownership. A module that needs input after return must copy it or document the retained lifetime.
+- A function returning allocated memory transfers ownership to the caller and documents how to release it and how many bytes are valid.
+- Byte buffers carry an explicit length. Writable buffers also carry a capacity. Do not use a NUL terminator as the only length contract.
+- Check size arithmetic before allocation or indexing. Mutating operations document whether failure leaves the original object unchanged.
+- The current mock TUI uses fixed arrays with separate lengths and has no heap allocations.
+
 ## Errors and diagnostics
 
-- Integer-returning reusable functions return `0` on success and `-1` on failure.
-- Pointer-returning functions return `NULL` on failure.
-- Reusable functions report errors to their caller and do not call `exit()` or print debug logs.
-- `main()` maps normal exit to `0`, startup failure to `1`, and SIGINT interruption to `130`.
-- Startup diagnostics go to stderr, one line each, in the form `clementine: error: <message>\n`. Runtime UI messages stay in the TUI status line.
-
-## Temporary entry point
-
-`src/main.c` starts the current temporary mock TUI shell. It is useful for checking terminal startup, input, and shutdown; document edits are not yet connected to the Rope, session, or IPC layers.
+- Reusable functions return a `UiResult` or another documented module result; they do not call `exit()`.
+- The application entry point chooses process status after reusable modules return and cleanup has run.
+- Reusable modules do not print debug logs.
+- Startup/runtime failure messages go to stderr only before ncurses starts or after the terminal has been restored. User-facing messages during editing belong in the TUI.
+- Debug logging is disabled by default. Any future runtime debug log must use a destination separate from the active terminal stream.
+- `main()` returns `0` on normal exit, `1` on failure, and `130` after SIGINT.
 
 ## Build dependencies
 
 The build needs a C11 compiler, Make, and the ncurses wide-character development library. The smoke test needs Python 3 and a Unix-like system with pseudo-terminal support. The Makefile links `ncursesw` directly and does not require `pkg-config`.
 
-## Exact commands
+## Build and test commands
 
-Build:
+Build the normal program:
 
 ```sh
 make
 ```
 
-Run the automated smoke test:
+Run the normal PTY smoke test:
 
 ```sh
 make test
 ```
 
-Rebuild from a clean state and run the smoke test:
+Build and test from a clean generated-output directory:
 
 ```sh
-make clean && make && make test
+make clean && make test
 ```
 
-Build with debug symbols:
+Build the separate debug executable and run its smoke test:
 
 ```sh
 make debug
+make test-debug
 ```
 
-Build with AddressSanitizer and UndefinedBehaviorSanitizer, then run the smoke test:
+Start the debug executable under GDB:
 
 ```sh
-make sanitize && make test
+gdb --args ./build/debug/clementine
 ```
 
-Run the smoke test script directly:
+Useful GDB commands:
+
+```text
+break main
+run
+next
+step
+continue
+backtrace full
+frame 0
+info locals
+quit
+```
+
+Build and run the AddressSanitizer and UndefinedBehaviorSanitizer executable:
+
+```sh
+make sanitize
+make test-sanitize
+```
+
+Sanitizers only inspect paths exercised by tests. Record the compiler, command, and output when reporting a sanitizer result.
+
+Run the smoke test directly with the normal binary:
 
 ```sh
 ./tests/smoke_test.py
 ```
 
-Start the built program under GDB:
-
-```sh
-gdb ./build/clementine
-```
-
-Generated files live in `build/`; `make clean` removes that directory.
+The test also accepts `CLEMENTINE_BIN=/path/to/program` to select another build variant. Generated files live in `build/`; `make clean` removes that directory.
