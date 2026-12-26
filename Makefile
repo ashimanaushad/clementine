@@ -45,3 +45,23 @@ test-sanitize: $(SANITIZE_TARGET)
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+ROPE_TEST := build/test-rope
+ROPE_CPPFLAGS := $(CPPFLAGS) -DCLEMENTINE_ROPE_TEST_HOOKS -DROPE_LEAF_MAX=8
+
+test-rope: $(ROPE_TEST)
+	./$(ROPE_TEST)
+
+$(ROPE_TEST): src/rope/rope.c tests/test_rope.c include/rope.h
+	mkdir -p $(@D)
+	$(CC) $(ROPE_CPPFLAGS) $(CFLAGS) $(ROPE_SOURCE) tests/test_rope.c -o $@
+
+test-rope-debug:
+	mkdir -p build
+	$(CC) $(ROPE_CPPFLAGS) $(CFLAGS) -g -O0 $(ROPE_SOURCE) tests/test_rope.c -o build/test-rope-debug
+	./build/test-rope-debug
+
+test-rope-sanitize:
+	mkdir -p build
+	$(CC) $(ROPE_CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ROPE_SOURCE) tests/test_rope.c -o build/test-rope-sanitize
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-rope-sanitize
