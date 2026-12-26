@@ -181,10 +181,21 @@ int main(void)
 
     oom_sweep("", 0, 0, "x", 1);
     oom_sweep("", 0, 0, "0123456789abcdef", 16);
+    oom_sweep("abc", 3, 1, "x", 1);
     oom_sweep("abcdefghijklmnop", 16, 0, "x", 1);
     oom_sweep("abcdefghijklmnop", 16, 8, "x", 1);
     oom_sweep("abcdefghijklmnop", 16, 16, "x", 1);
+    oom_sweep("abcdefghijklmnop", 16, 0, "0123456789", 10);
+    oom_sweep("abcdefghijklmnop", 16, 8, "0123456789", 10);
+    oom_sweep("abcdefghijklmnop", 16, 16, "0123456789", 10);
     oom_sweep("abcdefghijklmnop", 16, 5, "0123456789", 10);
+    {
+        const char tall[] =
+            "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+        oom_sweep(tall, sizeof(tall) - 1, 0, "x", 1);
+        oom_sweep(tall, sizeof(tall) - 1, 53, "0123456789", 10);
+    }
 
     {
         char expected[2048] = "seed";
