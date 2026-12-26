@@ -759,6 +759,9 @@ RopeResult rope_extract(const Rope *rope, size_t start, size_t end,
 }
 
 #ifdef CLEMENTINE_ROPE_TEST_HOOKS
+enum { ROPE_TEST_CHECK_OOM = -1, ROPE_TEST_CHECK_INVALID = 0,
+       ROPE_TEST_CHECK_VALID = 1 };
+
 static int remember_node(const Node *node, Node ***visited,
                          size_t *count, size_t *capacity)
 {
@@ -766,9 +769,11 @@ static int remember_node(const Node *node, Node ***visited,
         if ((*visited)[i] == node) return 0;
     }
     if (*count == *capacity) {
+        if (*capacity > SIZE_MAX / 2) return -1;
         size_t next_capacity = *capacity == 0 ? 16 : *capacity * 2;
+        if (next_capacity > SIZE_MAX / sizeof(**visited)) return -1;
         Node **next = realloc(*visited, next_capacity * sizeof(*next));
-        if (next == NULL) return 0;
+        if (next == NULL) return -1;
         *visited = next;
         *capacity = next_capacity;
     }
@@ -776,45 +781,237 @@ static int remember_node(const Node *node, Node ***visited,
     return 1;
 }
 
-static int check_node(const Node *node, size_t *len, size_t *height,
+static int check_node(const Node *node, size_t depth, size_t *len,
+                      size_t *height, size_t *leaf_bytes, size_t flat_length,
+                      char *flat,
                       Node ***visited, size_t *count, size_t *capacity)
 {
-    if (!remember_node(node, visited, count, capacity)) return 0;
+    if (node == NULL || depth >= STACK_CAP) return ROPE_TEST_CHECK_INVALID;
+    int remembered = remember_node(node, visited, count, capacity);
+    if (remembered <= 0)
+        return remembered < 0 ? ROPE_TEST_CHECK_OOM : ROPE_TEST_CHECK_INVALID;
+    if (node->tx_next != NULL || node->tx_mark != 0 || node->tx_owned != 0)
+        return ROPE_TEST_CHECK_INVALID;
     if (node->leaf) {
         if (node->data == NULL || node->l != NULL || node->r != NULL ||
             node->len == 0 || node->len > ROPE_LEAF_MAX ||
             node->left_len != 0 || node->height != 1 ||
             memchr(node->data, 0, node->len) != NULL ||
-            !utf8((const unsigned char *)node->data, node->len)) return 0;
+            !utf8((const unsigned char *)node->data, node->len))
+            return ROPE_TEST_CHECK_INVALID;
+        if (node->len > ROPE_MAX_BYTES ||
+            *leaf_bytes > ROPE_MAX_BYTES - node->len ||
+            *leaf_bytes > flat_length || node->len > flat_length - *leaf_bytes)
+            return ROPE_TEST_CHECK_INVALID;
+        memcpy(flat + *leaf_bytes, node->data, node->len);
+        *leaf_bytes += node->len;
         *len = node->len;
         *height = 1;
-        return 1;
+        return ROPE_TEST_CHECK_VALID;
     }
-    if (node->l == NULL || node->r == NULL || node->data != NULL) return 0;
+    if (node->l == NULL || node->r == NULL || node->data != NULL)
+        return ROPE_TEST_CHECK_INVALID;
     size_t left_len, right_len, left_height, right_height;
-    if (!check_node(node->l, &left_len, &left_height, visited, count, capacity) ||
-        !check_node(node->r, &right_len, &right_height, visited, count, capacity)) return 0;
+    int result = check_node(node->l, depth + 1, &left_len, &left_height,
+                            leaf_bytes, flat_length, flat, visited, count, capacity);
+    if (result != ROPE_TEST_CHECK_VALID) return result;
+    result = check_node(node->r, depth + 1, &right_len, &right_height,
+                        leaf_bytes, flat_length, flat, visited, count, capacity);
+    if (result != ROPE_TEST_CHECK_VALID) return result;
+    if (right_len > SIZE_MAX - left_len || left_len + right_len > ROPE_MAX_BYTES ||
+        left_height >= STACK_CAP || right_height >= STACK_CAP)
+        return ROPE_TEST_CHECK_INVALID;
     size_t max_height = left_height > right_height ? left_height : right_height;
     if (node->left_len != left_len || node->len != left_len + right_len ||
-        node->height != max_height + 1 ||
-        (left_height > right_height ? left_height - right_height : right_height - left_height) > 1) return 0;
+        node->len > ROPE_MAX_BYTES || node->height != max_height + 1 ||
+        node->height >= STACK_CAP ||
+        (left_height > right_height ? left_height - right_height : right_height - left_height) > 1)
+        return ROPE_TEST_CHECK_INVALID;
     *len = node->len;
     *height = node->height;
-    return 1;
+    return ROPE_TEST_CHECK_VALID;
+}
+
+int rope_test_check_invariants_and_text(const Rope *rope,
+                                        const char *expected,
+                                        size_t expected_length)
+{
+    if (rope == NULL || (expected == NULL && expected_length != 0))
+        return ROPE_TEST_CHECK_INVALID;
+    if (rope->root == NULL)
+        return rope->length == 0 && expected_length == 0
+            ? ROPE_TEST_CHECK_VALID : ROPE_TEST_CHECK_INVALID;
+    if (rope->length == 0 || rope->length > ROPE_MAX_BYTES ||
+        expected_length != rope->length) return ROPE_TEST_CHECK_INVALID;
+    Node **visited = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    size_t len = 0, height = 0, leaf_bytes = 0;
+    char *flat = malloc(rope->length);
+    if (flat == NULL) return ROPE_TEST_CHECK_OOM;
+    int result = check_node(rope->root, 0, &len, &height, &leaf_bytes,
+                            rope->length,
+                            flat, &visited, &count, &capacity);
+    if (result == ROPE_TEST_CHECK_VALID &&
+        (len != rope->length || leaf_bytes != rope->length ||
+         memcmp(flat, expected, rope->length) != 0))
+        result = ROPE_TEST_CHECK_INVALID;
+    if (result == ROPE_TEST_CHECK_VALID) {
+        for (size_t i = 0; i < rope->length; i++) {
+            if (at(rope, i) != (unsigned char)flat[i]) {
+                result = ROPE_TEST_CHECK_INVALID;
+                break;
+            }
+        }
+    }
+    free(flat);
+    free(visited);
+    return result;
 }
 
 int rope_test_check_invariants(const Rope *rope)
 {
     if (rope == NULL) return 0;
     if (rope->root == NULL) return rope->length == 0;
+    /* This compatibility checker validates structure without an expected buffer. */
     Node **visited = NULL;
-    size_t count = 0;
-    size_t capacity = 0;
-    size_t len, height;
-    int valid = rope->length != 0 &&
-        check_node(rope->root, &len, &height, &visited, &count, &capacity) &&
-        len == rope->length;
+    size_t count = 0, capacity = 0, len = 0, height = 0, leaf_bytes = 0;
+    if (rope->length == 0 || rope->length > ROPE_MAX_BYTES) return 0;
+    char *flat = malloc(rope->length);
+    if (flat == NULL) return 0;
+    int result = check_node(rope->root, 0, &len, &height, &leaf_bytes,
+                            rope->length,
+                            flat, &visited, &count, &capacity);
+    if (result == ROPE_TEST_CHECK_VALID &&
+        (len != rope->length || leaf_bytes != rope->length))
+        result = ROPE_TEST_CHECK_INVALID;
+    if (result == ROPE_TEST_CHECK_VALID) {
+        for (size_t i = 0; i < rope->length; i++) {
+            if (at(rope, i) != (unsigned char)flat[i]) {
+                result = ROPE_TEST_CHECK_INVALID;
+                break;
+            }
+        }
+    }
+    free(flat);
     free(visited);
-    return valid;
+    return result == ROPE_TEST_CHECK_VALID;
+}
+
+static void test_graph(Node *root, Node *left, Node *right,
+                       Rope *rope, const char *left_text,
+                       const char *right_text)
+{
+    *left = (Node){ .data = (char *)left_text, .len = 1, .height = 1, .leaf = 1 };
+    *right = (Node){ .data = (char *)right_text, .len = 1, .height = 1, .leaf = 1 };
+    *root = (Node){ .l = left, .r = right, .len = 2, .left_len = 1,
+                    .height = 2, .leaf = 0 };
+    *rope = (Rope){ .root = root, .length = 2 };
+}
+
+static int rejects_graph(Rope *rope)
+{
+    return !rope_test_check_invariants(rope);
+}
+
+int rope_test_invariant_negative_tests(void)
+{
+    Node root, left, right, deeper[4];
+    Rope rope;
+    char valid_a[] = "a", valid_b[] = "b";
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    rope.length = 3;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    rope.length = 0;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.left_len++;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.len++;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.height++;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.height = STACK_CAP;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    deeper[0] = (Node){ .data = valid_a, .len = 1, .height = 1, .leaf = 1 };
+    deeper[1] = (Node){ .data = valid_b, .len = 1, .height = 1, .leaf = 1 };
+    deeper[2] = (Node){ .l = &deeper[0], .r = &deeper[1], .len = 2,
+                        .left_len = 1, .height = 2 };
+    deeper[3] = (Node){ .l = &left, .r = &deeper[2], .len = 3,
+                        .left_len = 1, .height = 3 };
+    root = (Node){ .l = &right, .r = &deeper[3], .len = 4,
+                   .left_len = 1, .height = 4 };
+    rope = (Rope){ .root = &root, .length = 4 };
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    left.len = 0;
+    if (!rejects_graph(&rope)) return 0;
+    char large[ROPE_LEAF_MAX + 1];
+    memset(large, 'x', sizeof(large));
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    left.data = large;
+    left.len = sizeof(large);
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.data = valid_a;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.l = NULL;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.r = NULL;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    left.tx_mark = 1;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    right.tx_owned = 1;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    left.tx_next = &right;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.l = &root;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    root.r = &left;
+    root.len = 2;
+    root.left_len = 1;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    deeper[0] = (Node){ .data = valid_a, .len = 1, .height = 1, .leaf = 1 };
+    deeper[1] = (Node){ .data = valid_b, .len = 1, .height = 1, .leaf = 1 };
+    deeper[2] = (Node){ .l = &deeper[0], .r = &deeper[1], .len = 2,
+                        .left_len = 1, .height = 2 };
+    root = (Node){ .l = &left, .r = &deeper[2], .len = 3,
+                   .left_len = 1, .height = 3 };
+    rope = (Rope){ .root = &root, .length = 2 };
+    if (rope_test_check_invariants_and_text(&rope, "ab", 2) !=
+        ROPE_TEST_CHECK_INVALID) return 0;
+    char bad_utf8[] = { (char)0xc0, (char)0xaf };
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    left.data = bad_utf8;
+    left.len = sizeof(bad_utf8);
+    root.left_len = sizeof(bad_utf8);
+    root.len = sizeof(bad_utf8) + 1;
+    rope.length = root.len;
+    if (!rejects_graph(&rope)) return 0;
+    char nul_text[] = { 'a', '\0' };
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    left.data = nul_text;
+    left.len = sizeof(nul_text);
+    root.left_len = sizeof(nul_text);
+    root.len = sizeof(nul_text) + 1;
+    rope.length = root.len;
+    if (!rejects_graph(&rope)) return 0;
+    test_graph(&root, &left, &right, &rope, valid_a, valid_b);
+    if (rope_test_check_invariants_and_text(&rope, "ax", 2) !=
+        ROPE_TEST_CHECK_INVALID) return 0;
+    return 1;
 }
 #endif
