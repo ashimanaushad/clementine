@@ -1,46 +1,80 @@
 # Clementine – Architecture Decisions
 
 ## 1. Text Indexing
-- Use UTF-8 byte offsets.
-- Validate UTF-8 character boundaries before edits.
-- Use half-open ranges: `[start, end)`.
-- Store newline (`\n`) as a normal byte.
+- Rope offsets and lengths count UTF-8 bytes. Valid positions are `[0, rope_length(rope)]`.
+- Edit and extraction ranges are half-open: `[start, end)`, with `0 <= start <= end <= rope_length(rope)`.
+- Every position and range endpoint must lie on a UTF-8 code-point boundary. Rope input is fully validated as UTF-8; malformed, overlong, surrogate, out-of-range, and truncated encodings are rejected.
+- Grapheme clusters and display-cell widths are outside the Rope indexing contract. A combining mark may have its own byte range.
+- Store newline (`\n`, `0x0A`) as a normal byte. It counts in length and offsets; there is no implicit trailing newline or sentinel.
+- Preserve carriage return (`\r`) and CRLF as input bytes. `\r\n` is two bytes and may be split between the two ASCII characters. UI Enter-key normalization is separate.
+- Embedded NUL bytes within the explicit input length are rejected. A terminating NUL outside that length is not Rope content.
 
 ## 2. Memory Ownership
 - Rope owns and manages its internal memory.
-- Rope input pointers are borrowed for the call and copied into Rope-owned storage; Rope does not retain caller buffers.
-- Text APIs take explicit byte lengths. `rope_extract()` returns newly allocated memory and reports its valid byte length through `out_length`.
-- The caller must free extracted text.
-- Mutating operations return an error without changing the Rope if validation or allocation fails.
-- `rope_destroy()` releases Rope internal memory.
+- Input pointers are borrowed for the call and copied into Rope-owned storage; Rope does not retain caller buffers. A previously extracted caller-owned buffer may be used as input while it remains alive.
+- Text APIs take explicit byte lengths. `text == NULL` is accepted only with length zero; zero-length inputs are never passed to `memcpy()`.
+- `rope_extract()` returns a caller-owned allocation of `extract_length + 1` bytes. It appends a NUL terminator, reports the valid text byte length separately, and must be released with `free()`.
+- Extracting an empty range returns a valid one-byte allocation containing `"\0"` and reports length zero.
+- Mutating operations leave the Rope byte-for-byte unchanged on every validation, UTF-8, limit, or allocation failure. Replacement is atomic; it is not implemented as a committed delete followed by a possibly failing insert.
+- `rope_destroy(NULL)` is a no-op. The caller must not use a Rope pointer after destruction and is responsible for clearing its own pointer.
+- The canonical empty Rope has byte length zero and no zero-length dangling leaves. Creation, empty construction, and full deletion produce this state.
+- `ROPE_MAX_BYTES` is `min(PTRDIFF_MAX - 1, SIZE_MAX - 1)`, ensuring an extracted result can reserve one additional terminator byte. Allocation may fail below this ceiling.
 
 ## 3. Rope API
 
+### P3.1 proposed signature update
+
+The signatures below replace the original P1.2 `0`/`-1` and pointer-return error convention. This update is proposed because those signatures cannot distinguish invalid input, range errors, configured-limit errors, and allocation failure. P3.1 uses a module-local `RopeResult`; no shared error header is introduced.
+
 ```c
-Rope *rope_create(void);
-Rope *rope_from_text(const char *text, size_t text_length);
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct Rope Rope;
+
+typedef enum {
+    ROPE_OK = 0,
+    ROPE_ERR_ARGUMENT,
+    ROPE_ERR_RANGE,
+    ROPE_ERR_UTF8,
+    ROPE_ERR_NUL,
+    ROPE_ERR_LIMIT,
+    ROPE_ERR_ALLOC
+} RopeResult;
+
+#define ROPE_MAX_BYTES \\
+    ((size_t)(((PTRDIFF_MAX - 1) < (SIZE_MAX - 1)) \\
+                  ? (PTRDIFF_MAX - 1) \\
+                  : (SIZE_MAX - 1)))
+
+RopeResult rope_create(Rope **out_rope);
+RopeResult rope_from_text(const char *text, size_t text_length,
+                          Rope **out_rope);
 void rope_destroy(Rope *rope);
-size_t rope_length(const Rope *rope);
-int rope_insert(Rope *rope, size_t pos,
-                const char *text, size_t text_length);
-int rope_delete(Rope *rope, size_t start, size_t end);
-int rope_replace(Rope *rope, size_t start, size_t end,
-                 const char *text, size_t text_length);
-char *rope_extract(const Rope *rope, size_t start, size_t end,
-                   size_t *out_length);
+RopeResult rope_length(const Rope *rope, size_t *out_length);
+RopeResult rope_insert(Rope *rope, size_t pos,
+                       const char *text, size_t text_length);
+RopeResult rope_delete(Rope *rope, size_t start, size_t end);
+RopeResult rope_replace(Rope *rope, size_t start, size_t end,
+                        const char *text, size_t text_length);
+RopeResult rope_extract(const Rope *rope, size_t start, size_t end,
+                        char **out_text, size_t *out_length);
 ```
 
-### Error Handling
-- `0` means success.
-- `-1` means error.
-- Pointer-returning functions return `NULL` on error.
+`out_rope`, `out_length`, and both extraction output pointers are required. When an output pointer is non-NULL, initialize it to NULL or zero before returning any error. `rope_length(NULL, ...)` returns `ROPE_ERR_ARGUMENT`, avoiding ambiguity with a valid empty Rope. `rope_destroy(NULL)` is safe; a dangling non-NULL pointer cannot be detected.
+
+`ROPE_ERR_ARGUMENT` covers NULL required objects/outputs and NULL text paired with positive length. `ROPE_ERR_RANGE` covers unordered or out-of-range numeric positions. `ROPE_ERR_UTF8` covers malformed input or endpoints inside a code point. `ROPE_ERR_NUL` covers embedded NUL input. `ROPE_ERR_LIMIT` covers `ROPE_MAX_BYTES` and checked-arithmetic limits. `ROPE_ERR_ALLOC` covers allocation failure.
+
+For insert, check `text_length <= ROPE_MAX_BYTES - old_length` after confirming the old length is within the maximum. For replace, validate the range, compute `retained_length = old_length - (end - start)`, then check `text_length <= ROPE_MAX_BYTES - retained_length`. Never check `old_length + text_length` before subtracting removed bytes. Check extraction's terminator addition before allocation.
+
+`rope_copy()` into caller-provided storage is deferred; `rope_extract()` is the P3.1 copying API. No balancing or node-splitting complexity is promised by this interface. `rope_length()` is expected to be O(1) using stored length metadata; extraction takes at least O(extracted bytes).
 
 ## 3.1 P1.2 API safety rules
 
 - The current UI API uses the module-local `UiResult` result enum. Reusable modules return errors to their callers and do not terminate the process. The application entry point chooses the process exit status after cleanup.
 - Public pointer contracts state whether inputs are borrowed, copied, retained, or transferred; returned allocated buffers belong to the caller and state their valid length and cleanup action.
 - Future text/byte APIs include explicit input lengths and output lengths. Keep capacity separate from length and check size arithmetic before allocation or indexing.
-- `rope_from_text()`, `rope_insert()`, `rope_replace()`, and `rope_extract()` signatures above establish explicit lengths; P3 must still review the NUL policy, error categories, limits, and failure atomicity before implementation.
+- P3.1 resolves the NUL policy, error categories, limits, and failure atomicity. API implementation, tree structure, deterministic allocator-failure tests, and UI integration remain later P3.x work.
 - A shared error header is not required by the current UI. Add a small shared result definition only if multiple implemented modules need the same caller-visible error categories.
 
 ## 4. Terminal UI
@@ -73,6 +107,7 @@ char *rope_extract(const Rope *rope, size_t start, size_t end,
 ## 9. Cursor Position
 - Represent cursor position using line and column.
 - Both values are zero-based.
+- Rope edit offsets are UTF-8 byte offsets; this does not finalize the cursor column unit.
 - Every cursor update includes the sender's client ID.
 - Exact column unit must be finalized before implementation.
 
