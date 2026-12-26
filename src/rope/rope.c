@@ -527,6 +527,37 @@ static size_t copy(const Rope *rope, size_t start, size_t end, char *out)
     return copied;
 }
 
+static int is_boundary(const Rope *rope, size_t pos)
+{
+    return pos == 0 || pos == rope->length ||
+        (at(rope, pos) & 0xc0u) != 0x80u;
+}
+
+static RopeResult compute_replace_length(size_t old_length, size_t start,
+                                         size_t end, size_t text_length,
+                                         size_t *new_length)
+{
+    if (start > end || end > old_length) return ROPE_ERR_RANGE;
+    size_t removed = end - start;
+    size_t retained = old_length - removed;
+    if (retained > ROPE_MAX_BYTES ||
+        text_length > ROPE_MAX_BYTES - retained) return ROPE_ERR_LIMIT;
+    if (new_length != NULL) *new_length = retained + text_length;
+    return ROPE_OK;
+}
+
+#ifdef CLEMENTINE_ROPE_TEST_HOOKS
+RopeResult rope_test_compute_replace_length(size_t old_length, size_t start,
+                                            size_t end, size_t text_length,
+                                            size_t *new_length)
+{
+    if (new_length != NULL) *new_length = 0;
+    if (new_length == NULL) return ROPE_ERR_ARGUMENT;
+    return compute_replace_length(old_length, start, end, text_length,
+                                  new_length);
+}
+#endif
+
 RopeResult rope_insert(Rope *rope, size_t pos,
                        const char *text, size_t text_length)
 {
@@ -583,6 +614,117 @@ RopeResult rope_insert(Rope *rope, size_t pos,
         txn_rollback(&txn);
         return ROPE_ERR_ALLOC;
     }
+    rope->root = new_root;
+    rope->length = new_length;
+    txn_commit(&txn, new_root);
+    destroy_unshared(old_root);
+    clear_tree_marks(new_root);
+    return ROPE_OK;
+}
+
+RopeResult rope_delete(Rope *rope, size_t start, size_t end)
+{
+    if (rope == NULL) return ROPE_ERR_ARGUMENT;
+    if (start > end || end > rope->length) return ROPE_ERR_RANGE;
+    if (!is_boundary(rope, start) || !is_boundary(rope, end)) {
+        return ROPE_ERR_UTF8;
+    }
+    if (start == end) return ROPE_OK;
+    if (start == 0 && end == rope->length) {
+        destroy_nodes(rope->root);
+        rope->root = NULL;
+        rope->length = 0;
+        return ROPE_OK;
+    }
+
+    /* Partial deletion may leave a small non-empty edge leaf; it still meets
+       the leaf invariant and is not coalesced with its neighbor here. */
+    size_t old_length = rope->length;
+    Node *old_root = rope->root;
+    Node *prefix = NULL;
+    Node *rest = old_root;
+    Node *discarded = NULL;
+    Node *suffix = NULL;
+    InsertTxn txn = { NULL };
+
+    if (start != 0 && !split(&txn, old_root, start, &prefix, &rest)) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
+    if (end == old_length) {
+        discarded = rest;
+    } else if (!split(&txn, rest, end - start, &discarded, &suffix)) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
+    (void)discarded;
+    Node *new_root = join(&txn, prefix, suffix);
+    if (new_root == NULL) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
+
+    rope->root = new_root;
+    rope->length = old_length - (end - start);
+    txn_commit(&txn, new_root);
+    destroy_unshared(old_root);
+    clear_tree_marks(new_root);
+    return ROPE_OK;
+}
+
+RopeResult rope_replace(Rope *rope, size_t start, size_t end,
+                        const char *text, size_t text_length)
+{
+    if (rope == NULL) return ROPE_ERR_ARGUMENT;
+    if (text == NULL && text_length != 0) return ROPE_ERR_ARGUMENT;
+    if (start > end || end > rope->length) return ROPE_ERR_RANGE;
+    if (!is_boundary(rope, start) || !is_boundary(rope, end)) {
+        return ROPE_ERR_UTF8;
+    }
+
+    size_t new_length = 0;
+    RopeResult length_result = compute_replace_length(
+        rope->length, start, end, text_length, &new_length);
+    if (length_result != ROPE_OK) return length_result;
+    if (text_length == 0) return rope_delete(rope, start, end);
+    if (start == end) return rope_insert(rope, start, text, text_length);
+
+    const unsigned char *input = (const unsigned char *)text;
+    if (memchr(input, 0, text_length) != NULL) return ROPE_ERR_NUL;
+    if (!utf8(input, text_length)) return ROPE_ERR_UTF8;
+
+    size_t old_length = rope->length;
+    Node *old_root = rope->root;
+    Node *prefix = NULL;
+    Node *rest = old_root;
+    Node *discarded = NULL;
+    Node *suffix = NULL;
+    InsertTxn txn = { NULL };
+
+    if (start != 0 && !split(&txn, old_root, start, &prefix, &rest)) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
+    if (end == old_length) {
+        discarded = rest;
+    } else if (!split(&txn, rest, end - start, &discarded, &suffix)) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
+    (void)discarded;
+
+    const unsigned char *p = input;
+    size_t rem = text_length;
+    Node *inserted = build_txn(&txn, &p, &rem, chunks(p, rem));
+    Node *head = inserted == NULL ? NULL : join(&txn, prefix, inserted);
+    Node *new_root = head == NULL ? NULL : join(&txn, head, suffix);
+    if (new_root == NULL) {
+        txn_rollback(&txn);
+        return ROPE_ERR_ALLOC;
+    }
+
+    /* Replacement commits only after the complete new tree exists. Any failure
+       above rolls back transaction-owned nodes and preserves the old Rope. */
     rope->root = new_root;
     rope->length = new_length;
     txn_commit(&txn, new_root);
