@@ -10,6 +10,8 @@ void rope_test_fail_at(size_t);
 void rope_test_reset(void);
 size_t rope_test_calls(void);
 int rope_test_check_invariants(const Rope *);
+int rope_test_check_invariants_and_text(const Rope *, const char *, size_t);
+int rope_test_invariant_negative_tests(void);
 RopeResult rope_test_compute_replace_length(size_t, size_t, size_t, size_t,
                                             size_t *);
 
@@ -25,6 +27,7 @@ static void expect_text(Rope *rope, const char *expected, size_t length)
 {
     char *actual = NULL;
     size_t actual_length = 0;
+    assert(rope_test_check_invariants_and_text(rope, expected, length) == 1);
     assert(rope_test_check_invariants(rope));
     assert(rope_length(rope, &actual_length) == ROPE_OK);
     size_t reported_length = actual_length;
@@ -133,6 +136,68 @@ static void oom_replace_sweep(const char *initial, size_t initial_length,
         expect_unchanged(rope, initial, initial_length);
         rope_destroy(rope);
     }
+}
+
+static size_t next_utf8_boundary(const char *text, size_t length, size_t pos)
+{
+    unsigned char lead = (unsigned char)text[pos];
+    size_t width = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    return pos + width <= length ? pos + width : length;
+}
+
+static void test_mixed_utf8_line_stress(void)
+{
+    static const char *const pieces[] = {
+        "A", "\xc2\xa2", "\xe2\x82\xac", "\xf0\x9f\x98\x80",
+        "e\xcc\x81", "\n", "\r\n", "Z"
+    };
+    char expected[2048] = "seed\n";
+    size_t size = 5;
+    Rope *rope = make_rope(expected, size);
+    for (size_t op = 0; op < 240; op++) {
+        size_t boundaries[2049];
+        size_t count = 0;
+        boundaries[count++] = 0;
+        for (size_t pos = 0; pos < size;) {
+            pos = next_utf8_boundary(expected, size, pos);
+            boundaries[count++] = pos;
+        }
+        size_t a = (op * 17 + 3) % count;
+        size_t start = boundaries[a];
+        if (op % 3 == 0 || count < 2) {
+            const char *piece = pieces[op % (sizeof(pieces) / sizeof(pieces[0]))];
+            size_t add = strlen(piece);
+            memmove(expected + start + add, expected + start, size - start);
+            memcpy(expected + start, piece, add);
+            assert(rope_insert(rope, start, piece, add) == ROPE_OK);
+            size += add;
+        } else {
+            size_t b = a + 1 + (op % 3);
+            if (b >= count) b = count - 1;
+            size_t end = boundaries[b];
+            if (end == start) end = boundaries[count - 1];
+            if (op % 3 == 1) {
+                assert(rope_delete(rope, start, end) == ROPE_OK);
+                memmove(expected + start, expected + end, size - end);
+                size -= end - start;
+            } else {
+                const char *piece = pieces[(op * 5 + 1) %
+                                           (sizeof(pieces) / sizeof(pieces[0]))];
+                size_t add = strlen(piece);
+                memmove(expected + start + add, expected + end, size - end);
+                memcpy(expected + start, piece, add);
+                assert(rope_replace(rope, start, end, piece, add) == ROPE_OK);
+                size = size - (end - start) + add;
+            }
+        }
+        expect_text(rope, expected, size);
+    }
+    assert(rope_delete(rope, 0, size) == ROPE_OK);
+    expect_text(rope, "", 0);
+    const char rebuilt[] = "A\xc2\xa2\xe2\x82\xac\xf0\x9f\x98\x80\r\nend";
+    assert(rope_insert(rope, 0, rebuilt, sizeof(rebuilt) - 1) == ROPE_OK);
+    expect_text(rope, rebuilt, sizeof(rebuilt) - 1);
+    rope_destroy(rope);
 }
 
 static void test_delete_replace(void)
@@ -448,6 +513,8 @@ int main(void)
     size_t length = 0;
 
     rope_test_reset();
+    assert(rope_test_invariant_negative_tests());
+    test_mixed_utf8_line_stress();
     assert(rope_create(&rope) == ROPE_OK);
     assert(rope_test_check_invariants(rope));
     assert(rope_insert(rope, 0, NULL, 0) == ROPE_OK);

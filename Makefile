@@ -12,7 +12,7 @@ TARGET := $(BUILD_DIR)/clementine
 DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
 SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
 
-.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize
+.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-pos test-pos-debug test-pos-sanitize
 
 all: $(TARGET)
 
@@ -65,3 +65,24 @@ test-rope-sanitize:
 	mkdir -p build
 	$(CC) $(ROPE_CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ROPE_SOURCE) tests/test_rope.c -o build/test-rope-sanitize
 	ASAN_OPTIONS=detect_leaks=1 ./build/test-rope-sanitize
+
+POS_TEST := build/test-pos
+POS_SOURCE := src/text_position.c
+POS_HEADER := include/text_position.h
+
+test-pos: $(POS_TEST)
+	./$(POS_TEST)
+
+$(POS_TEST): $(POS_SOURCE) tests/test_text_position.c $(POS_HEADER)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(POS_SOURCE) tests/test_text_position.c -o $@
+
+test-pos-debug:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O0 $(POS_SOURCE) tests/test_text_position.c -o build/test-pos-debug
+	./build/test-pos-debug
+
+test-pos-sanitize:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(POS_SOURCE) tests/test_text_position.c -o build/test-pos-sanitize
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-pos-sanitize
