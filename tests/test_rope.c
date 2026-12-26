@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef ROPE_LEAF_MAX
+#define ROPE_LEAF_MAX 256u
+#endif
+
 void rope_test_fail_at(size_t);
 void rope_test_reset(void);
 size_t rope_test_calls(void);
@@ -143,6 +147,539 @@ static size_t next_utf8_boundary(const char *text, size_t length, size_t pos)
     unsigned char lead = (unsigned char)text[pos];
     size_t width = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
     return pos + width <= length ? pos + width : length;
+}
+
+typedef struct {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} ReferenceText;
+
+static uint64_t random_next(uint64_t *state)
+{
+    uint64_t value = (*state += UINT64_C(0x9e3779b97f4a7c15));
+    value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+
+static void random_failure(uint64_t seed, size_t step, const char *operation,
+                           size_t start, size_t end, size_t text_length,
+                           RopeResult expected, RopeResult actual,
+                           const ReferenceText *reference, const Rope *rope)
+{
+    size_t actual_length = 0;
+    RopeResult length_result = rope_length(rope, &actual_length);
+    char *actual_text = NULL;
+    size_t extracted_length = 0;
+    RopeResult extract_result = rope_extract(rope, 0, actual_length,
+                                              &actual_text, &extracted_length);
+    fprintf(stderr,
+            "random rope failure seed=%llu step=%zu op=%s start=%zu end=%zu text_len=%zu expected_result=%d actual_result=%d length_result=%d expected_len=%zu actual_len=%zu extract_result=%d actual_bytes=",
+            (unsigned long long)seed, step, operation, start, end, text_length,
+            (int)expected, (int)actual, (int)length_result,
+            reference->length, actual_length, (int)extract_result);
+    if (actual_text != NULL) {
+        for (size_t i = 0; i < extracted_length; i++)
+            fprintf(stderr, "%02x", (unsigned char)actual_text[i]);
+    }
+    fprintf(stderr, " expected_bytes=");
+    for (size_t i = 0; i < reference->length; i++)
+        fprintf(stderr, "%02x", (unsigned char)reference->bytes[i]);
+    fputc('\n', stderr);
+    free(actual_text);
+    abort();
+}
+
+static void random_check(uint64_t seed, size_t step, const char *operation,
+                         size_t start, size_t end, size_t text_length,
+                         RopeResult expected, RopeResult actual,
+                         Rope *rope, const ReferenceText *reference)
+{
+    if (actual != expected ||
+        !rope_test_check_invariants_and_text(rope, reference->bytes,
+                                             reference->length)) {
+        random_failure(seed, step, operation, start, end, text_length,
+                       expected, actual, reference, rope);
+    }
+}
+
+static void reference_reserve(ReferenceText *reference, size_t needed)
+{
+    if (needed <= reference->capacity) return;
+    size_t capacity = reference->capacity == 0 ? 64 : reference->capacity;
+    while (capacity < needed) {
+        if (capacity > SIZE_MAX / 2) abort();
+        capacity *= 2;
+    }
+    char *bytes = realloc(reference->bytes, capacity);
+    if (bytes == NULL) abort();
+    reference->bytes = bytes;
+    reference->capacity = capacity;
+}
+
+static void reference_edit(ReferenceText *reference, size_t start, size_t end,
+                           const char *text, size_t text_length)
+{
+    size_t retained = reference->length - (end - start);
+    reference_reserve(reference, retained + text_length + 1);
+    memmove(reference->bytes + start + text_length,
+            reference->bytes + end, reference->length - end);
+    if (text_length != 0) memcpy(reference->bytes + start, text, text_length);
+    reference->length = retained + text_length;
+    reference->bytes[reference->length] = '\0';
+}
+
+static size_t collect_boundaries(const ReferenceText *reference,
+                                 size_t *boundaries)
+{
+    size_t count = 0;
+    boundaries[count++] = 0;
+    size_t pos = 0;
+    while (pos < reference->length) {
+        pos = next_utf8_boundary(reference->bytes, reference->length, pos);
+        boundaries[count++] = pos;
+    }
+    return count;
+}
+
+static void test_seeded_random(uint64_t seed)
+{
+    static const char *const pieces[] = {
+        "", "A", "\xc2\xa2", "\xe2\x82\xac", "\xf0\x9f\x98\x80",
+        "e\xcc\x81", "\n", "\r", "\r\n", "line\none\nline",
+        "0123456789abcdef0123456789abcdef"
+    };
+    const size_t limit = ROPE_LEAF_MAX == 8 ? 512 : 1400;
+    char *initial = malloc(limit + 1);
+    size_t *boundaries = malloc((limit + 2) * sizeof(*boundaries));
+    if (initial == NULL || boundaries == NULL) abort();
+    size_t initial_length = ROPE_LEAF_MAX == 8 ? 320 : 1100;
+    for (size_t i = 0; i < initial_length; i++)
+        initial[i] = i % 29 == 28 ? '\n' : (char)('a' + i % 26);
+    initial[initial_length] = '\0';
+    ReferenceText reference = { NULL, 0, 0 };
+    reference_reserve(&reference, initial_length + 1);
+    memcpy(reference.bytes, initial, initial_length + 1);
+    reference.length = initial_length;
+    Rope *rope = make_rope(initial, initial_length);
+    uint64_t state = seed;
+
+    for (size_t step = 0; step < 750; step++) {
+        size_t count = collect_boundaries(&reference, boundaries);
+        size_t a = (size_t)(random_next(&state) % count);
+        size_t start = boundaries[a];
+        size_t b = a + (size_t)(random_next(&state) % (count - a));
+        size_t end = boundaries[b];
+        unsigned action = (unsigned)(random_next(&state) % 10);
+        if (step % 71 == 70) {
+            action = 5;
+            start = 0;
+            end = reference.length;
+        }
+        const char *piece = pieces[random_next(&state) %
+                                   (sizeof(pieces) / sizeof(pieces[0]))];
+        size_t piece_length = strlen(piece);
+        RopeResult result;
+        const char *operation;
+
+        if (step % 11 == 10) {
+            static const char malformed[] = { (char)0xed, (char)0xa0, (char)0x80 };
+            static const char embedded_nul[] = { 'x', '\0', 'y' };
+            switch (step % 7) {
+            case 0:
+                operation = "invalid-reversed-delete";
+                result = rope_delete(rope, reference.length, 0);
+                random_check(seed, step, operation, reference.length, 0, 0,
+                             ROPE_ERR_RANGE, result, rope, &reference);
+                break;
+            case 1:
+                operation = "invalid-overflow-extract";
+                {
+                    char *output = (char *)1;
+                    size_t output_length = SIZE_MAX;
+                    result = rope_extract(rope, 1, SIZE_MAX, &output,
+                                          &output_length);
+                    if (result != ROPE_ERR_RANGE || output != NULL ||
+                        output_length != 0)
+                        random_failure(seed, step, operation, 1, SIZE_MAX, 0,
+                                       ROPE_ERR_RANGE, result, &reference, rope);
+                }
+                random_check(seed, step, operation, 1, SIZE_MAX, 0,
+                             ROPE_ERR_RANGE, result, rope, &reference);
+                break;
+            case 2:
+                operation = "invalid-malformed-replace";
+                result = rope_replace(rope, start, end, malformed,
+                                      sizeof(malformed));
+                random_check(seed, step, operation, start, end,
+                             sizeof(malformed), ROPE_ERR_UTF8, result,
+                             rope, &reference);
+                break;
+            case 3:
+                operation = "invalid-nul-insert";
+                result = rope_insert(rope, start, embedded_nul,
+                                     sizeof(embedded_nul));
+                random_check(seed, step, operation, start, start,
+                             sizeof(embedded_nul), ROPE_ERR_NUL, result,
+                             rope, &reference);
+                break;
+            case 4:
+                operation = "invalid-null-insert";
+                result = rope_insert(rope, start, NULL, 1);
+                random_check(seed, step, operation, start, start, 1,
+                             ROPE_ERR_ARGUMENT, result, rope, &reference);
+                break;
+            case 5:
+                operation = "invalid-size-max-insert";
+                result = rope_insert(rope, SIZE_MAX, "x", 1);
+                random_check(seed, step, operation, SIZE_MAX, SIZE_MAX, 1,
+                             ROPE_ERR_RANGE, result, rope, &reference);
+                break;
+            default:
+                {
+                    size_t interior = 0;
+                    for (size_t i = 1; i < reference.length; i++) {
+                        if (((unsigned char)reference.bytes[i] & 0xc0u) == 0x80u) {
+                            interior = i;
+                            break;
+                        }
+                    }
+                    if (interior != 0) {
+                        operation = "invalid-interior-delete";
+                        result = rope_delete(rope, interior, interior);
+                        random_check(seed, step, operation, interior, interior,
+                                     0, ROPE_ERR_UTF8, result, rope, &reference);
+                    } else {
+                        operation = "invalid-malformed-replace-fallback";
+                        result = rope_replace(rope, start, end, malformed,
+                                              sizeof(malformed));
+                        random_check(seed, step, operation, start, end,
+                                     sizeof(malformed), ROPE_ERR_UTF8,
+                                     result, rope, &reference);
+                    }
+                }
+                break;
+            }
+        } else if (action <= 3 && reference.length + piece_length <= limit) {
+            operation = "insert";
+            result = rope_insert(rope, start, piece, piece_length);
+            if (result != ROPE_OK)
+                random_failure(seed, step, operation, start, start,
+                               piece_length, ROPE_OK, result, &reference, rope);
+            reference_edit(&reference, start, start, piece, piece_length);
+        } else if (action <= 5) {
+            operation = "delete";
+            result = rope_delete(rope, start, end);
+            if (result != ROPE_OK)
+                random_failure(seed, step, operation, start, end, 0,
+                               ROPE_OK, result, &reference, rope);
+            reference_edit(&reference, start, end, NULL, 0);
+        } else if (action <= 7 && reference.length - (end - start) +
+                   piece_length <= limit) {
+            operation = "replace";
+            result = rope_replace(rope, start, end, piece, piece_length);
+            if (result != ROPE_OK)
+                random_failure(seed, step, operation, start, end,
+                               piece_length, ROPE_OK, result, &reference, rope);
+            reference_edit(&reference, start, end, piece, piece_length);
+        } else {
+            operation = "extract";
+            char *actual = NULL;
+            size_t actual_length = 0;
+            result = rope_extract(rope, start, end, &actual, &actual_length);
+            if (result != ROPE_OK || actual_length != end - start ||
+                memcmp(actual, reference.bytes + start, actual_length) != 0) {
+                random_failure(seed, step, operation, start, end, 0,
+                               ROPE_OK, result, &reference, rope);
+            }
+            free(actual);
+        }
+        random_check(seed, step, operation, start, end, piece_length,
+                     ROPE_OK, ROPE_OK, rope, &reference);
+    }
+    rope_destroy(rope);
+    free(reference.bytes);
+    free(boundaries);
+    free(initial);
+}
+
+static void test_lifecycle_and_extract_contract(void)
+{
+    Rope *rope = (Rope *)1;
+    size_t length = 99;
+    char *text = (char *)1;
+
+    assert(rope_create(&rope) == ROPE_OK && rope != NULL);
+    assert(rope_length(rope, &length) == ROPE_OK && length == 0);
+    rope_destroy(rope);
+    rope_destroy(NULL);
+
+    rope = (Rope *)1;
+    assert(rope_from_text(NULL, 0, &rope) == ROPE_OK && rope != NULL);
+    Rope *empty_from_null = rope;
+    rope = (Rope *)1;
+    assert(rope_from_text("", 0, &rope) == ROPE_OK && rope != NULL);
+    assert(rope_length(rope, &length) == ROPE_OK && length == 0);
+    assert(rope_test_check_invariants_and_text(rope, "", 0));
+    rope_destroy(empty_from_null);
+    rope_destroy(rope);
+
+    rope_test_fail_at(1);
+    rope = (Rope *)1;
+    assert(rope_create(&rope) == ROPE_ERR_ALLOC && rope == NULL);
+    rope_test_reset();
+
+    rope = (Rope *)1;
+    assert(rope_from_text(NULL, 1, &rope) == ROPE_ERR_ARGUMENT && rope == NULL);
+    rope = (Rope *)1;
+    assert(rope_from_text("x", ROPE_MAX_BYTES + 1, &rope) == ROPE_ERR_LIMIT &&
+           rope == NULL);
+    rope = (Rope *)1;
+    assert(rope_from_text("x", SIZE_MAX, &rope) == ROPE_ERR_LIMIT && rope == NULL);
+    {
+        const char nul[] = { (char)0xc0, 0 };
+        const char *invalid[] = {
+            "\xed\xa0\x80", "\xc0\xaf", "\xf4\x90\x80\x80",
+            "\x80", "\xe2\x82"
+        };
+        const size_t sizes[] = { 3, 2, 4, 1, 2 };
+        rope = (Rope *)1;
+        assert(rope_from_text(nul, sizeof(nul), &rope) == ROPE_ERR_NUL &&
+               rope == NULL);
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            rope = (Rope *)1;
+            assert(rope_from_text(invalid[i], sizes[i], &rope) == ROPE_ERR_UTF8);
+            assert(rope == NULL);
+        }
+    }
+
+    length = 99;
+    assert(rope_length(NULL, &length) == ROPE_ERR_ARGUMENT && length == 0);
+    assert(rope_create(NULL) == ROPE_ERR_ARGUMENT);
+    rope = make_rope("abc", 3);
+    assert(rope_length(rope, NULL) == ROPE_ERR_ARGUMENT);
+    text = (char *)1;
+    length = 99;
+    assert(rope_extract(rope, 0, 0, &text, &length) == ROPE_OK);
+    assert(text != NULL && text[0] == '\0' && length == 0);
+    free(text);
+
+    const char contents[] = "ab\r\ncd0123456789";
+    rope_destroy(rope);
+    rope = make_rope(contents, sizeof(contents) - 1);
+    const size_t empty_ranges[] = { 0, 3, ROPE_LEAF_MAX, sizeof(contents) - 1 };
+    for (size_t i = 0; i < sizeof(empty_ranges) / sizeof(empty_ranges[0]); i++) {
+        size_t pos = empty_ranges[i];
+        if (pos > sizeof(contents) - 1) pos = sizeof(contents) - 1;
+        text = NULL;
+        length = SIZE_MAX;
+        assert(rope_extract(rope, pos, pos, &text, &length) == ROPE_OK);
+        assert(text != NULL && text[0] == '\0' && length == 0);
+        free(text);
+    }
+    assert(rope_extract(rope, 2, 3, &text, &length) == ROPE_OK);
+    assert(length == 1 && text[0] == '\r');
+    free(text);
+    assert(rope_extract(rope, 3, 4, &text, &length) == ROPE_OK);
+    assert(length == 1 && text[0] == '\n');
+    free(text);
+
+    const char utf[] = "A\xc2\xa2\xe2\x82\xacZ";
+    rope_destroy(rope);
+    rope = make_rope(utf, sizeof(utf) - 1);
+    const size_t interior = 2;
+    const size_t starts[] = { interior, interior };
+    const size_t ends[] = { interior, sizeof(utf) - 1 };
+    for (size_t i = 0; i < 2; i++) {
+        text = (char *)1;
+        length = 99;
+        assert(rope_extract(rope, starts[i], ends[i], &text, &length) ==
+               ROPE_ERR_UTF8);
+        assert(text == NULL && length == 0);
+    }
+    text = (char *)1;
+    length = 99;
+    assert(rope_extract(rope, 0, interior, &text, &length) == ROPE_ERR_UTF8);
+    assert(text == NULL && length == 0);
+    assert(rope_extract(rope, 1, 2, NULL, &length) == ROPE_ERR_ARGUMENT &&
+           length == 0);
+    text = (char *)1;
+    assert(rope_extract(rope, 1, 2, &text, NULL) == ROPE_ERR_ARGUMENT &&
+           text == NULL);
+    const size_t bad_starts[] = { 5, SIZE_MAX, SIZE_MAX - 2, 1 };
+    const size_t bad_ends[] = { 4, SIZE_MAX, SIZE_MAX - 1, SIZE_MAX };
+    for (size_t i = 0; i < sizeof(bad_starts) / sizeof(bad_starts[0]); i++) {
+        text = (char *)1;
+        length = 99;
+        assert(rope_extract(rope, bad_starts[i], bad_ends[i], &text, &length) ==
+               ROPE_ERR_RANGE);
+        assert(text == NULL && length == 0);
+    }
+    assert(rope_extract(rope, 0, sizeof(utf), &text, &length) == ROPE_ERR_RANGE);
+    assert(text == NULL && length == 0);
+
+    rope_destroy(rope);
+    rope = make_rope("abcdefgh", 8);
+    assert(rope_delete(rope, 8, 0) == ROPE_ERR_RANGE);
+    assert(rope_delete(rope, SIZE_MAX, 0) == ROPE_ERR_RANGE);
+    assert(rope_delete(rope, 0, 9) == ROPE_ERR_RANGE);
+    assert(rope_replace(rope, 8, 0, "x", 1) == ROPE_ERR_RANGE);
+    assert(rope_replace(rope, 1, SIZE_MAX, "x", 1) == ROPE_ERR_RANGE);
+    assert(rope_replace(rope, SIZE_MAX - 2, SIZE_MAX - 1, "x", 1) ==
+           ROPE_ERR_RANGE);
+    assert(rope_replace(rope, 0, 0, "x", ROPE_MAX_BYTES + 1) ==
+           ROPE_ERR_LIMIT);
+    assert(rope_insert(rope, 9, "x", 1) == ROPE_ERR_RANGE);
+    assert(rope_insert(rope, 0, "x", ROPE_MAX_BYTES + 1) == ROPE_ERR_LIMIT);
+    expect_unchanged(rope, "abcdefgh", 8);
+
+    char cross_leaf[ROPE_LEAF_MAX * 3 + 2];
+    memset(cross_leaf, 'c', sizeof(cross_leaf) - 1);
+    cross_leaf[sizeof(cross_leaf) - 1] = '\0';
+    const char *oom_inputs[] = { "", "single leaf", cross_leaf };
+    const size_t oom_lengths[] = { 0, 11, sizeof(cross_leaf) - 1 };
+    rope_destroy(rope);
+    rope = NULL;
+    for (size_t i = 0; i < 3; i++) {
+        rope = make_rope(oom_inputs[i], oom_lengths[i]);
+        text = (char *)1;
+        length = 99;
+        rope_test_fail_at(1);
+        assert(rope_extract(rope, 0, oom_lengths[i], &text, &length) ==
+               ROPE_ERR_ALLOC);
+        assert(text == NULL && length == 0);
+        rope_test_reset();
+        rope_destroy(rope);
+    }
+}
+
+static void test_insert_and_multiline_contract(void)
+{
+    char initial[ROPE_LEAF_MAX * 3 + 4];
+    for (size_t i = 0; i < sizeof(initial) - 1; i++)
+        initial[i] = i == ROPE_LEAF_MAX - 1 ? '\n' : 'a';
+    size_t length = sizeof(initial) - 1;
+    Rope *rope = make_rope(initial, length);
+    assert(rope_insert(rope, ROPE_LEAF_MAX, "X", 1) == ROPE_OK);
+    memmove(initial + ROPE_LEAF_MAX + 1, initial + ROPE_LEAF_MAX,
+            length - ROPE_LEAF_MAX);
+    initial[ROPE_LEAF_MAX] = 'X';
+    length++;
+    expect_text(rope, initial, length);
+    assert(rope_insert(rope, length / 2, NULL, 0) == ROPE_OK);
+    assert(rope_insert(rope, 0, "", 0) == ROPE_OK);
+    expect_unchanged(rope, initial, length);
+    rope_destroy(rope);
+
+    insert_expect("ab", 2, 1, "\n", 1, "a\nb", 3);
+    insert_expect("a\nb", 3, 1, "X", 1, "aX\nb", 4);
+    insert_expect("a\nb", 3, 2, "X", 1, "a\nXb", 4);
+    insert_expect("abcd", 4, 2, "one\ntwo\nthree", 13,
+                  "abone\ntwo\nthreecd", 17);
+
+    {
+        char chunk[ROPE_LEAF_MAX * 2 + 3];
+        for (size_t i = 0; i < sizeof(chunk) - 1; i++)
+            chunk[i] = i % 31 == 30 ? '\n' : 'c';
+        size_t chunk_length = sizeof(chunk) - 1;
+        chunk[chunk_length] = '\0';
+        rope = make_rope("", 0);
+        assert(rope_insert(rope, 0, chunk, chunk_length) == ROPE_OK);
+        expect_text(rope, chunk, chunk_length);
+        rope_destroy(rope);
+    }
+
+    rope = make_rope("A\xc2\xa2Z", 4);
+    assert(rope_insert(rope, 2, NULL, 0) == ROPE_ERR_UTF8);
+    expect_unchanged(rope, "A\xc2\xa2Z", 4);
+    assert(rope_insert(rope, 5, "x", 1) == ROPE_ERR_RANGE);
+    assert(rope_insert(rope, (size_t)-5, "x", 1) == ROPE_ERR_RANGE);
+    expect_unchanged(rope, "A\xc2\xa2Z", 4);
+    rope_destroy(rope);
+
+    {
+        char large[ROPE_LEAF_MAX * 4 + 16];
+        for (size_t i = 0; i < sizeof(large) - 1; i++)
+            large[i] = i % 41 == 40 ? '\n' : 'q';
+        size_t large_length = sizeof(large) - 1;
+        size_t insertion_pos = ROPE_LEAF_MAX * 2;
+        const char multiline[] = "multiline\nreplacement\ntext";
+        char *expected = malloc(large_length + sizeof(multiline));
+        assert(expected != NULL);
+        memcpy(expected, large, insertion_pos);
+        memcpy(expected + insertion_pos, multiline, sizeof(multiline) - 1);
+        memcpy(expected + insertion_pos + sizeof(multiline) - 1,
+               large + insertion_pos, large_length - insertion_pos);
+        rope = make_rope(large, large_length);
+        assert(rope_insert(rope, insertion_pos, multiline,
+                           sizeof(multiline) - 1) == ROPE_OK);
+        expect_text(rope, expected, large_length + sizeof(multiline) - 1);
+        free(expected);
+        rope_destroy(rope);
+        rope = make_rope(large, large_length);
+        assert(rope_insert(rope, 0, NULL, 0) == ROPE_OK);
+        assert(rope_insert(rope, large_length, "", 0) == ROPE_OK);
+        expect_text(rope, large, large_length);
+        rope_destroy(rope);
+
+        large[ROPE_LEAF_MAX] = '\n';
+        large[ROPE_LEAF_MAX * 2] = '\n';
+        rope = make_rope(large, large_length);
+        size_t delete_start = 2;
+        size_t delete_end = ROPE_LEAF_MAX * 3;
+        assert(rope_delete(rope, delete_start, delete_end) == ROPE_OK);
+        char *after_delete = malloc(large_length - (delete_end - delete_start) + 1);
+        assert(after_delete != NULL);
+        memcpy(after_delete, large, delete_start);
+        memcpy(after_delete + delete_start, large + delete_end,
+               large_length - delete_end);
+        size_t after_length = large_length - (delete_end - delete_start);
+        after_delete[after_length] = '\0';
+        expect_text(rope, after_delete, after_length);
+        rope_destroy(rope);
+        free(after_delete);
+
+        rope = make_rope(large, large_length);
+        assert(rope_replace(rope, 0, 1, "first", 5) == ROPE_OK);
+        assert(rope_replace(rope, ROPE_LEAF_MAX, ROPE_LEAF_MAX + 1,
+                            "middle\nline", 11) == ROPE_OK);
+        size_t final_length = 0;
+        assert(rope_length(rope, &final_length) == ROPE_OK);
+        assert(rope_replace(rope, final_length - 1, final_length,
+                            "last", 4) == ROPE_OK);
+        assert(rope_length(rope, &final_length) == ROPE_OK);
+        assert(final_length == large_length + 5 - 1 + 11 - 1 + 4 - 1);
+        assert(rope_test_check_invariants(rope));
+        rope_destroy(rope);
+    }
+
+    {
+        char crlf[ROPE_LEAF_MAX * 2 + 1];
+        memset(crlf, 'r', sizeof(crlf) - 1);
+        crlf[ROPE_LEAF_MAX - 1] = '\r';
+        crlf[ROPE_LEAF_MAX] = '\n';
+        crlf[sizeof(crlf) - 1] = '\0';
+        rope = make_rope(crlf, sizeof(crlf) - 1);
+        assert(rope_replace(rope, ROPE_LEAF_MAX - 1, ROPE_LEAF_MAX + 1,
+                            "\nline\n", 6) == ROPE_OK);
+        assert(rope_test_check_invariants(rope));
+        rope_destroy(rope);
+    }
+}
+
+static void test_seeded_default_set(void)
+{
+    static const uint64_t seeds[] = {
+        UINT64_C(1), UINT64_C(0x123456789abcdef0),
+        UINT64_C(0x9e3779b97f4a7c15), UINT64_C(0xdeadbeef),
+        UINT64_C(0xffffffffffffffff)
+    };
+    for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
+        fprintf(stderr, "rope randomized seed=%llu\n",
+                (unsigned long long)seeds[i]);
+        test_seeded_random(seeds[i]);
+    }
 }
 
 static void test_mixed_utf8_line_stress(void)
@@ -506,7 +1043,7 @@ static void test_delete_replace(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     Rope *rope = NULL;
     char *text = NULL;
@@ -650,6 +1187,23 @@ int main(void)
     free(text);
     rope_destroy(rope);
     test_delete_replace();
+    test_lifecycle_and_extract_contract();
+    test_insert_and_multiline_contract();
+    if (argc == 3 && strcmp(argv[1], "--seed") == 0) {
+        char *end = NULL;
+        unsigned long long parsed = strtoull(argv[2], &end, 0);
+        if (end == argv[2] || *end != '\0') {
+            fprintf(stderr, "invalid rope test seed: %s\n", argv[2]);
+            return 2;
+        }
+        fprintf(stderr, "rope randomized seed=%llu\n", parsed);
+        test_seeded_random((uint64_t)parsed);
+    } else if (argc == 1) {
+        test_seeded_default_set();
+    } else {
+        fprintf(stderr, "usage: %s [--seed <u64>]\n", argv[0]);
+        return 2;
+    }
     puts("rope tests passed");
     return 0;
 }

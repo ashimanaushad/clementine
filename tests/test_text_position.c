@@ -37,7 +37,10 @@ static void expect_utf8_error(const char *text, size_t length, size_t offset)
 int main(void)
 {
     expect_bytes("", 0, 0, 0, 0);
+    expect_bytes(NULL, 0, 0, 0, 0);
     expect_codepoints(NULL, 0, 0, 0, 0);
+    expect_bytes("offset", 6, 0, 0, 0);
+    expect_codepoints("offset", 6, 0, 0, 0);
     expect_bytes("ab\ncd", 5, 2, 0, 2);
     expect_bytes("ab\ncd", 5, 3, 1, 0);
     expect_bytes("\nab", 3, 1, 1, 0);
@@ -57,6 +60,8 @@ int main(void)
     expect_bytes("e\xcc\x81", 3, 3, 0, 3);
     expect_codepoints("e\xcc\x81", 3, 3, 0, 2);
     expect_codepoints("\xe2\x82\xac\n\xf0\x9f\x98\x80", 8, 8, 1, 1);
+    expect_codepoints("a\r\nb\n\xe2\x82\xac", 8, 3, 1, 0);
+    expect_codepoints("a\r\nb\n\xe2\x82\xac", 8, 8, 2, 1);
     expect_utf8_error(utf, sizeof(utf) - 1, 2);
 
     const char *invalid[] = { "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80",
@@ -68,6 +73,7 @@ int main(void)
     const char embedded_nul[] = { 'a', '\0', 'b' };
     expect_utf8_error(embedded_nul, sizeof(embedded_nul), 2);
     expect_utf8_error(embedded_nul, sizeof(embedded_nul), 0);
+    expect_utf8_error(embedded_nul, sizeof(embedded_nul), sizeof(embedded_nul));
 
     size_t line = 5, column = 5;
     assert(text_position_from_offset_bytes(NULL, 1, 0, &line, &column) ==

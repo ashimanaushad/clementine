@@ -12,7 +12,7 @@ TARGET := $(BUILD_DIR)/clementine
 DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
 SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
 
-.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-pos test-pos-debug test-pos-sanitize
+.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize
 
 all: $(TARGET)
 
@@ -65,6 +65,16 @@ test-rope-sanitize:
 	mkdir -p build
 	$(CC) $(ROPE_CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ROPE_SOURCE) tests/test_rope.c -o build/test-rope-sanitize
 	ASAN_OPTIONS=detect_leaks=1 ./build/test-rope-sanitize
+
+test-rope-default:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) -DCLEMENTINE_ROPE_TEST_HOOKS $(CFLAGS) $(ROPE_SOURCE) tests/test_rope.c -o build/test-rope-default
+	./build/test-rope-default
+
+test-rope-default-sanitize:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) -DCLEMENTINE_ROPE_TEST_HOOKS $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ROPE_SOURCE) tests/test_rope.c -o build/test-rope-default-sanitize
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-rope-default-sanitize
 
 POS_TEST := build/test-pos
 POS_SOURCE := src/text_position.c
