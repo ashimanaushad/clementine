@@ -1,20 +1,19 @@
+CC ?= cc
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Iinclude
+CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Werror
+LDLIBS += -lncursesw
 
-CC = gcc
-
-CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Iinclude
-NCURSES_CFLAGS = $(shell pkg-config --cflags ncursesw)
-NCURSES_LIBS = $(shell pkg-config --libs ncursesw)
-
-SRC = $(wildcard src/*.c)
-TARGET = build/clementine
+SOURCES := $(wildcard src/*.c)
+HEADERS := $(wildcard include/*.h)
+TARGET := build/clementine
 
 .PHONY: all clean test debug sanitize
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	mkdir -p build
-	$(CC) $(CFLAGS) $(NCURSES_CFLAGS) $(SRC) -o $(TARGET) $(NCURSES_LIBS)
+$(TARGET): $(SOURCES) $(HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(SOURCES) -o $@ $(LDLIBS)
 
 test: $(TARGET)
 	python3 tests/smoke_test.py

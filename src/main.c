@@ -18,12 +18,12 @@ int main(void)
     sa.sa_flags = 0;
 
     if (sigaction(SIGINT, &sa, NULL) == -1) {
-        fprintf(stderr, "Error: Failed to configure signal handler.\n");
+        fprintf(stderr, "clementine: error: failed to install SIGINT handler\n");
         return 1;
     }
 
     if (ui_init() != 0) {
-        fprintf(stderr, "Error: Failed to initialize terminal UI.\n");
+        fprintf(stderr, "clementine: error: failed to initialize terminal UI\n");
         return 1;
     }
 

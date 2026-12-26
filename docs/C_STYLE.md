@@ -1,120 +1,76 @@
+# C Coding and Build Conventions
 
-# Clementine C Coding Conventions
+## C standard and warnings
 
-## 1. C Standard
-- Use C11 standard.
-- Compile with -Wall, -Wextra and -Wpedantic.
-- Avoid compiler warnings.
+Use C11. The default build enables `-Wall -Wextra -Wpedantic -Werror`; fix warnings instead of suppressing them. POSIX declarations are enabled with `_POSIX_C_SOURCE=200809L` because the terminal entry point uses `sigaction()`.
 
-## 2. Naming Conventions
-- Functions: snake_case
-- Variables: snake_case
-- Constants: UPPER_SNAKE_CASE
-- Struct types: PascalCase
-- Header files: lowercase with underscores.
+## Naming and layout
 
-## 3. Formatting
-- Use 4 spaces for indentation.
-- Do not use tabs for C code indentation.
-- Opening braces stay on the same line.
-- Keep functions small and readable.
+- Functions and variables use `snake_case`.
+- Constants and macros use `UPPER_SNAKE_CASE`.
+- Struct types use `PascalCase`.
+- Header filenames use lowercase with underscores.
+- Header guards use `CLEMENTINE_<FILE_BASENAME>_H`, for example `CLEMENTINE_UI_H`.
+- Use four spaces for C indentation and keep functions small.
 
-## 4. Header Files
-- Every header file must use include guards.
-- Declare public functions in header files.
-- Include only the headers required.
+## Errors and diagnostics
 
-## 5. Memory Management
-- Every allocated memory block must have a clear owner.
-- Free dynamically allocated memory.
-- Check allocation failures.
+- Integer-returning reusable functions return `0` on success and `-1` on failure.
+- Pointer-returning functions return `NULL` on failure.
+- Reusable functions report errors to their caller and do not call `exit()` or print debug logs.
+- `main()` maps normal exit to `0`, startup failure to `1`, and SIGINT interruption to `130`.
+- Startup diagnostics go to stderr, one line each, in the form `clementine: error: <message>\n`. Runtime UI messages stay in the TUI status line.
 
-## 6. Error Handling
-- Check return values of functions.
-- Do not silently ignore errors.
-- Use the error conventions defined in DECISIONS.md.
+## Temporary entry point
 
-## 7. Git
-- Use meaningful commit messages.
-- Do not commit generated build files.
-- Work on assigned feature branches.
-## 8. Logging
-- Reusable modules must not print debug messages directly.
-- Error information should be returned to the caller.
-- Diagnostic messages should use stderr.
-- Do not write debug output to the active ncurses screen.
-- Debug logging must be disabled by default.
+`src/main.c` starts the current temporary mock TUI shell. It is useful for checking terminal startup, input, and shutdown; document edits are not yet connected to the Rope, session, or IPC layers.
 
+## Build dependencies
 
-## 9. Debugging and Testing
+The build needs a C11 compiler, Make, and the ncurses wide-character development library. The smoke test needs Python 3 and a Unix-like system with pseudo-terminal support. The Makefile links `ncursesw` directly and does not require `pkg-config`.
 
-### Debug Build
-Build the project with debugging symbols and without optimization:
+## Exact commands
 
-```bash
+Build:
+
+```sh
+make
+```
+
+Run the automated smoke test:
+
+```sh
+make test
+```
+
+Rebuild from a clean state and run the smoke test:
+
+```sh
+make clean && make && make test
+```
+
+Build with debug symbols:
+
+```sh
 make debug
-Run the AddressSanitizer and UndefinedBehaviorSanitizer build and test:
-`make sanitize && make test````
+```
 
-### GDB
-Run the application using GDB:
+Build with AddressSanitizer and UndefinedBehaviorSanitizer, then run the smoke test:
 
-```bash
+```sh
+make sanitize && make test
+```
+
+Run the smoke test script directly:
+
+```sh
+./tests/smoke_test.py
+```
+
+Start the built program under GDB:
+
+```sh
 gdb ./build/clementine
 ```
 
-Useful GDB commands:
-- `break main` - Set a breakpoint at main.
-- `run` - Start the application.
-- `next` - Execute the next line.
-- `step` - Step into a function.
-- `continue` - Continue execution.
-- `backtrace` - Display the call stack.
-- `quit` - Exit GDB.
-
-### AddressSanitizer and UndefinedBehaviorSanitizer
-
-Build with sanitizers enabled:
-
-```bash
-make sanitize
-```
-
-Run the smoke test:
-
-```bash
-make test
-```
-
-Sanitizers help detect memory errors and undefined behaviour during execution.
-
-### Automated Tests
-
-Run the project's smoke tests:
-
-```bash
-make test
-```
-
-Clean generated build files:
-
-```bash
-make clean
-```
-
-## Testing Commands
-
-Run a clean build:
-`make clean && make`
-
-Run the smoke test:
-`make test`
-
-Run the smoke test directly:
-`./tests/smoke_test.py`
-
-Run the debug build:
-`make debug`
-
-Run the AddressSanitizer and UndefinedBehaviorSanitizer build and test:
-`make sanitize && make test`
+Generated files live in `build/`; `make clean` removes that directory.

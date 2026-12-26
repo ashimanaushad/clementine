@@ -1,5 +1,5 @@
-#ifndef UI_H
-#define UI_H
+#ifndef CLEMENTINE_UI_H
+#define CLEMENTINE_UI_H
 
 /*
  * Initializes the terminal UI.
