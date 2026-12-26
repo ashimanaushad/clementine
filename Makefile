@@ -1,31 +1,46 @@
+CC ?= cc
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Iinclude
+CFLAGS ?=
+CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Werror
+LDLIBS += -lncursesw
 
-CC = gcc
+SOURCES := $(wildcard src/*.c)
+HEADERS := $(wildcard include/*.h)
+BUILD_DIR ?= build
+TARGET := $(BUILD_DIR)/clementine
+DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
+SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
 
-CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Iinclude
-NCURSES_CFLAGS = $(shell pkg-config --cflags ncursesw)
-NCURSES_LIBS = $(shell pkg-config --libs ncursesw)
-
-SRC = $(wildcard src/*.c)
-TARGET = build/clementine
-
-.PHONY: all clean test debug sanitize
+.PHONY: all clean test debug test-debug sanitize test-sanitize
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	mkdir -p build
-	$(CC) $(CFLAGS) $(NCURSES_CFLAGS) $(SRC) -o $(TARGET) $(NCURSES_LIBS)
+$(TARGET): $(SOURCES) $(HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(SOURCES) -o $@ $(LDLIBS)
 
 test: $(TARGET)
-	python3 tests/smoke_test.py
+	CLEMENTINE_BIN=$(abspath $(TARGET)) python3 tests/smoke_test.py
 
-debug:
-	$(MAKE) clean
-	$(MAKE) CFLAGS="$(CFLAGS) -g -O0" all
+debug: $(DEBUG_TARGET)
 
-sanitize:
-	$(MAKE) clean
-	$(MAKE) CFLAGS="$(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer" all
+$(DEBUG_TARGET): $(SOURCES) $(HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O0 $(LDFLAGS) $(SOURCES) -o $@ $(LDLIBS)
+
+test-debug: $(DEBUG_TARGET)
+	CLEMENTINE_BIN=$(abspath $(DEBUG_TARGET)) python3 tests/smoke_test.py
+
+sanitize: $(SANITIZE_TARGET)
+
+$(SANITIZE_TARGET): $(SOURCES) $(HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined \
+		-fno-omit-frame-pointer $(LDFLAGS) $(SOURCES) -o $@ $(LDLIBS)
+
+test-sanitize: $(SANITIZE_TARGET)
+	ASAN_OPTIONS=detect_leaks=1 CLEMENTINE_BIN=$(abspath $(SANITIZE_TARGET)) \
+		python3 tests/smoke_test.py
 
 clean:
-	rm -rf build
+	rm -rf $(BUILD_DIR)
