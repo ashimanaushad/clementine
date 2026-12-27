@@ -12,7 +12,7 @@ TARGET := $(BUILD_DIR)/clementine
 DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
 SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
 
-.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize
+.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize test-keymap test-keymap-debug test-keymap-sanitize
 
 all: $(TARGET)
 
@@ -120,3 +120,24 @@ test-engine-sanitize:
 	mkdir -p build
 	$(CC) $(ENGINE_CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_SOURCES) tests/test_engine.c -o build/test-engine-sanitize
 	ASAN_OPTIONS=detect_leaks=1 ./build/test-engine-sanitize
+
+KEYMAP_TEST := build/test-keymap
+KEYMAP_SOURCE := src/keymap.c
+KEYMAP_HEADER := include/keymap.h
+
+test-keymap: $(KEYMAP_TEST)
+	./$(KEYMAP_TEST)
+
+$(KEYMAP_TEST): $(KEYMAP_SOURCE) tests/test_keymap.c $(KEYMAP_HEADER)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(KEYMAP_SOURCE) tests/test_keymap.c -o $@
+
+test-keymap-debug:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O0 $(KEYMAP_SOURCE) tests/test_keymap.c -o build/test-keymap-debug
+	./build/test-keymap-debug
+
+test-keymap-sanitize:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(KEYMAP_SOURCE) tests/test_keymap.c -o build/test-keymap-sanitize
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-keymap-sanitize

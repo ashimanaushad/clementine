@@ -129,5 +129,13 @@ For insert, check `text_length <= ROPE_MAX_BYTES - old_length` after confirming 
 - Restrict socket permissions to the owner (`0600`).
 - Remove the socket during normal shutdown.
 
+## 13. P5.1 Modal Keymap
+- The finalized minimal keymap and terminal/encoding edge cases are specified in `docs/KEYMAP.md`.
+- Keyboard input is normalized to library-agnostic events and translated to typed modal intents. The keymap does not depend on ncurses and does not mutate the document.
+- P5.1 printable text input is ASCII-only. UTF-8 keyboard decoding is deferred; Backspace over existing UTF-8 text must delete a complete code point.
+- Normal navigation is line-local for horizontal movement, supports both `hjkl` and arrows, and does not bind bare `q`. Insert Left/Right can cross line breaks. Sticky vertical `desired_column` is deferred.
+- Cursor offsets remain valid byte offsets in `[0, length]`. The display/cursor column unit in §9 remains open and is not resolved by this keymap decision.
+- Command matching is exact: `q` and `q!` request quit, empty submission is silent, other commands report unknown command, and whitespace is not trimmed. The controller enforces the 63-byte command limit.
+
 ---
 
