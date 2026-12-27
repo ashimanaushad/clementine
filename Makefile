@@ -12,7 +12,7 @@ TARGET := $(BUILD_DIR)/clementine
 DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
 SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
 
-.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize
+.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize
 
 all: $(TARGET)
 
@@ -96,3 +96,27 @@ test-pos-sanitize:
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(POS_SOURCE) tests/test_text_position.c -o build/test-pos-sanitize
 	ASAN_OPTIONS=detect_leaks=1 ./build/test-pos-sanitize
+
+ENGINE_TEST := build/test-engine
+ENGINE_SOURCES := src/engine.c src/rope/rope.c src/text_position.c
+ENGINE_HEADERS := include/engine.h include/rope.h include/text_position.h
+ENGINE_CPPFLAGS := $(CPPFLAGS) -DCLEMENTINE_ENGINE_TEST_HOOKS -DCLEMENTINE_ROPE_TEST_HOOKS
+
+.PHONY: test-engine test-engine-debug test-engine-sanitize
+
+test-engine: $(ENGINE_TEST)
+	./$(ENGINE_TEST)
+
+$(ENGINE_TEST): $(ENGINE_SOURCES) tests/test_engine.c $(ENGINE_HEADERS)
+	mkdir -p $(@D)
+	$(CC) $(ENGINE_CPPFLAGS) $(CFLAGS) $(ENGINE_SOURCES) tests/test_engine.c -o $@
+
+test-engine-debug:
+	mkdir -p build
+	$(CC) $(ENGINE_CPPFLAGS) $(CFLAGS) -g -O0 $(ENGINE_SOURCES) tests/test_engine.c -o build/test-engine-debug
+	./build/test-engine-debug
+
+test-engine-sanitize:
+	mkdir -p build
+	$(CC) $(ENGINE_CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_SOURCES) tests/test_engine.c -o build/test-engine-sanitize
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-engine-sanitize
