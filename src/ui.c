@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "cursor.h"
 #include "ui.h"
 
 extern volatile sig_atomic_t interrupted;
@@ -115,80 +116,6 @@ static UiResult offset_to_position(const char *text, size_t length,
     }
 
     return UI_OK;
-}
-
-static size_t get_line_count(const char *text, size_t length)
-{
-    size_t count = 1;
-
-    for (size_t index = 0; index < length; index++) {
-        if (text[index] == '\n') {
-            count++;
-        }
-    }
-
-    return count;
-}
-
-static size_t get_line_start(const char *text, size_t length,
-                             size_t target_line)
-{
-    size_t line = 0;
-
-    for (size_t index = 0; index < length; index++) {
-        if (line == target_line) {
-            return index;
-        }
-
-        if (text[index] == '\n') {
-            line++;
-        }
-    }
-
-    return length;
-}
-
-static size_t get_line_end(const char *text, size_t length,
-                           size_t target_line)
-{
-    size_t start = get_line_start(text, length, target_line);
-    size_t end = start;
-
-    while (end < length && text[end] != '\n') {
-        end++;
-    }
-
-    return end;
-}
-
-static size_t move_vertical(const char *text, size_t length,
-                            size_t current_line, size_t current_column,
-                            int direction)
-{
-    size_t total_lines = get_line_count(text, length);
-    size_t target_line = current_line;
-
-    if (direction > 0) {
-        if (current_line + 1 >= total_lines) {
-            return get_line_end(text, length, current_line);
-        }
-        target_line++;
-    } else {
-        if (current_line == 0) {
-            return get_line_start(text, length, current_line);
-        }
-        target_line--;
-    }
-
-    size_t target_start = get_line_start(text, length, target_line);
-    size_t target_end = get_line_end(text, length, target_line);
-    size_t target_length = target_end - target_start;
-
-    if (current_column > target_length) {
-        current_column = target_length;
-    }
-
-    return target_start + current_column;
 }
 
 static UiResult restore_terminal(void)
@@ -451,12 +378,10 @@ UiResult ui_run(void)
                         }
                         break;
                     case 'j':
-                        cursor = move_vertical(text, length, cursor_line,
-                                               cursor_column, 1);
+                        (void)cursor_move_vertical(text, length, cursor, 1, &cursor);
                         break;
                     case 'k':
-                        cursor = move_vertical(text, length, cursor_line,
-                                               cursor_column, -1);
+                        (void)cursor_move_vertical(text, length, cursor, -1, &cursor);
                         break;
                     case 'q':
                         return UI_OK;
@@ -478,11 +403,9 @@ UiResult ui_run(void)
                     cursor++;
                 }
             } else if (event.type == EVENT_UP) {
-                cursor = move_vertical(text, length, cursor_line,
-                                       cursor_column, -1);
+                (void)cursor_move_vertical(text, length, cursor, -1, &cursor);
             } else if (event.type == EVENT_DOWN) {
-                cursor = move_vertical(text, length, cursor_line,
-                                       cursor_column, 1);
+                (void)cursor_move_vertical(text, length, cursor, 1, &cursor);
             } else if (event.type == EVENT_BACKSPACE) {
                 if (cursor > 0 && cursor <= length) {
                     memmove(&text[cursor - 1], &text[cursor],
