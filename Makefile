@@ -11,9 +11,7 @@ BUILD_DIR ?= build
 TARGET := $(BUILD_DIR)/clementine
 DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
 SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
-
-.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize test-keymap test-keymap-debug test-keymap-sanitize
-
+.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize test-keymap test-keymap-debug test-keymap-sanitize test-cursor test-cursor-debug test-cursor-sanitize
 all: $(TARGET)
 
 $(TARGET): $(SOURCES) $(ROPE_SOURCE) $(HEADERS)
@@ -141,3 +139,23 @@ test-keymap-sanitize:
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(KEYMAP_SOURCE) tests/test_keymap.c -o build/test-keymap-sanitize
 	ASAN_OPTIONS=detect_leaks=1 ./build/test-keymap-sanitize
+CURSOR_TEST := build/test-cursor
+CURSOR_SOURCE := src/cursor.c
+CURSOR_HEADER := include/cursor.h
+
+test-cursor: $(CURSOR_TEST)
+	./$(CURSOR_TEST)
+
+$(CURSOR_TEST): $(CURSOR_SOURCE) tests/test_cursor.c $(CURSOR_HEADER)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CURSOR_SOURCE) tests/test_cursor.c -o $@
+
+test-cursor-debug:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O0 $(CURSOR_SOURCE) tests/test_cursor.c -o build/test-cursor-debug
+	./build/test-cursor-debug
+
+test-cursor-sanitize:
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(CURSOR_SOURCE) tests/test_cursor.c -o build/test-cursor-sanitize
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-cursor-sanitize
