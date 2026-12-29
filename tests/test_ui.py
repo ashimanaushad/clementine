@@ -35,7 +35,8 @@ def read_until(fd, marker, timeout):
             return output
 
     raise RuntimeError(
-        f"Expected output not found: {marker.decode(errors='replace')}"
+        f"Expected output not found: {marker.decode(errors='replace')}. "
+        f"Received terminal bytes: {output[-2000:]!r}"
     )
 
 
@@ -50,11 +51,22 @@ def main():
     try:
         read_until(fd, b"Welcome to Clementine!", TIMEOUT)
 
-        # Insert text, backspace once, insert newline,
-        # leave insert mode, and submit an invalid command.
-        os.write(fd, b"iabc\x7f\r\x1b:invalid\r")
+        # Insert abc, backspace c, and insert a newline.
+        for key in [b"i", b"a", b"b", b"c", b"\x7f", b"\r"]:
+            os.write(fd, key)
+            time.sleep(0.2)
 
-        # Verify that the UI displays its invalid-command message.
+        # Wait for the next rendered screen update.
+        output = read_until(fd, b"\x1b[5d", TIMEOUT)
+
+        if b"ab" not in output:
+            raise RuntimeError("Expected edited text 'ab' was not rendered")
+
+        if b"\x1b[24;9H3" not in output:
+            raise RuntimeError("Expected document length 3 after editing")
+
+        # Leave insert mode and submit an invalid command.
+        os.write(fd, b"\x1b:invalid\r")
         read_until(fd, b"Error: Unknown command", TIMEOUT)
 
         # Quit only after the error message has been observed.
@@ -74,8 +86,10 @@ def main():
                         f"Editor exited with status {code}"
                     )
 
-                print("PASS: UI startup, editing interaction, "
-                      "invalid command and quit")
+                print(
+                    "PASS: UI startup, insertion, backspace, "
+                    "newline, invalid command and quit"
+                )
                 return
 
             time.sleep(0.05)
