@@ -224,7 +224,7 @@ static UiResult render_frame(const char *text, size_t length,
         }
     } else {
         written = snprintf(status_line, sizeof(status_line),
-                           "Length: %zu | MOCK - NOT SAVED | %s",
+                           "Length: %zu | ENGINE - NOT SAVED | %s",
                            length, status_message);
         if (written < 0 || (size_t)written >= sizeof(status_line) ||
             write_line(*screen_height - 1, status_line,
