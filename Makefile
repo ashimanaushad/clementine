@@ -12,7 +12,7 @@ TARGET := $(BUILD_DIR)/clementine
 DEBUG_TARGET := $(BUILD_DIR)/debug/clementine
 SANITIZE_TARGET := $(BUILD_DIR)/sanitize/clementine
 
-.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize test-keymap test-keymap-debug test-keymap-sanitize
+.PHONY: all clean test debug test-debug sanitize test-sanitize test-rope test-rope-debug test-rope-sanitize test-rope-default test-rope-default-sanitize test-pos test-pos-debug test-pos-sanitize test-engine test-engine-debug test-engine-sanitize test-keymap test-keymap-debug test-keymap-sanitize test-ui
 
 all: $(TARGET)
 
@@ -22,7 +22,8 @@ $(TARGET): $(SOURCES) $(ROPE_SOURCE) $(HEADERS)
 
 test: $(TARGET)
 	CLEMENTINE_BIN=$(abspath $(TARGET)) python3 tests/smoke_test.py
-
+test-ui: $(TARGET)
+	CLEMENTINE_BIN=$(abspath $(TARGET)) python3 tests/test_ui.py
 debug: $(DEBUG_TARGET)
 
 $(DEBUG_TARGET): $(SOURCES) $(ROPE_SOURCE) $(HEADERS)
