@@ -6,7 +6,7 @@
 
 **Project name:** Clementine  
 **Project title:** Clementine: A Collaborative, TUI-Oriented Modal Text Editor  
-**Primary implementation language:** C  
+**Primary implementation language:** Rust
 **Target environment:** Linux/Unix terminal, including remote use through SSH.
 
 Clementine is a terminal-native collaborative text editor. Multiple users should be able to join one shared editing session from separate terminal client instances. Users may connect locally or remotely to the host using SSH. The editor should provide keyboard-driven modal editing, a shared document view, and independent cursor positions for each user.
@@ -141,69 +141,64 @@ The project report describes this as the end-to-end workflow. Keep module bounda
 
 ## 5. Technology direction
 
-### Required direction
+### Current direction
 
-- **Language:** C.
-- **Platform:** Linux/Unix.
-- **Terminal UI:** a terminal handling library such as `ncurses` may be evaluated.
-- **IPC:** Unix Domain Sockets (POSIX socket APIs).
-- **Text model:** Rope data structure implemented in C.
-- **Persistence:** standard C file I/O / POSIX file operations as appropriate.
-- **Build:** use the repository's existing build system if present; otherwise propose a simple Makefile.
+- **Language:** Rust (2021 edition, minimum Rust 1.75).
+- **Platform:** Linux/Unix terminal.
+- **Terminal UI:** ncursesw through a small FFI adapter.
+- **IPC:** Unix Domain Sockets, planned for the session implementation.
+- **Text model:** persistent, balanced Rope with UTF-8 byte offsets.
+- **Persistence:** Rust standard library file I/O when implemented.
+- **Build:** Cargo.
 
-### C implementation guidance
+The project owner selected Rust on 2026-12-31. The existing C modules were
+ported to Rust. The terminal adapter still links the system ncursesw library.
 
-- Use structs to represent Rope nodes, editor state, clients, messages, commands, and cursors.
-- Define ownership and lifetime rules for allocated memory.
-- Check allocation and system-call return values.
-- Avoid buffer overflows and unsafe string handling.
-- Keep headers and implementation files modular.
-- Keep the IPC protocol explicit and versionable.
-- Handle `EINTR`, partial reads/writes, client disconnects, and socket cleanup.
-- Do not introduce C++ or switch the project to another primary language without explicit approval.
+### Build and run
 
-Do not assume a library has been selected merely because it is suggested here. Check the repository and document dependencies before adding them.
+Install Rust 1.75 or newer and the ncurses development library
+(`libncurses-dev` on Ubuntu). Python 3 is needed for the PTY tests.
 
-## 6. Suggested source layout
+```sh
+cargo build
+cargo run
+cargo test
+CLEMENTINE_BIN="$PWD/target/debug/clementine" python3 tests/smoke_test.py
+CLEMENTINE_BIN="$PWD/target/debug/clementine" python3 tests/test_ui.py
+```
 
-This is a proposed organization, not a requirement to restructure an existing repository. Inspect the current repository first and preserve useful existing files.
+Use `i` to enter Insert mode, Escape to return to Normal, and `:q` or
+`:q!` to quit. The current editor holds a local, unsaved document.
+
+### Rust implementation guidance
+
+- Keep modules small and expose typed results for expected errors.
+- Use owned data and borrowed slices to make lifetimes explicit.
+- Keep unsafe code confined to the terminal adapter and document its invariants.
+- Keep protocol encoding explicit and versioned when IPC is implemented.
+- Run Cargo tests and the terminal PTY tests for changes to the editor.
+
+## 6. Source layout
 
 ```text
-Clementine/
-├── README.md
-├── CLAUDE.md
-├── Makefile
-├── include/
-│   ├── rope.h
-│   ├── editor.h
-│   ├── protocol.h
-│   ├── session.h
-│   └── storage.h
-├── src/
-│   ├── main.c
-│   ├── client/
-│   │   ├── client.c
-│   │   ├── input.c
-│   │   └── renderer.c
-│   ├── editor/
-│   │   ├── modal.c
-│   │   ├── commands.c
-│   │   └── cursor.c
-│   ├── rope/
-│   │   └── rope.c
-│   ├── ipc/
-│   │   ├── ipc_client.c
-│   │   └── ipc_server.c
-│   ├── session/
-│   │   ├── session.c
-│   │   └── dispatcher.c
-│   └── storage/
-│       └── persistence.c
-└── tests/
-    ├── test_rope.c
-    ├── test_protocol.c
-    └── test_session.c
+Cargo.toml
+src/
+  main.rs             application entry point
+  lib.rs              module exports
+  rope.rs             balanced text storage
+  engine.rs           document edits and revisions
+  text_position.rs    byte/code-point position conversion
+  cursor.rs           cursor movement
+  keymap.rs           modal input translation
+  ui.rs               ncurses adapter and local controller
+tests/
+  rope.rs             Rope tests
+  engine.rs           engine and navigation tests
+  smoke_test.py       terminal startup and limits
+  test_ui.py          terminal editing interactions
 ```
+
+Session IPC, collaboration and persistence remain planned work.
 
 ## 7. Development sequence
 
@@ -218,7 +213,7 @@ Implement incrementally. Do not attempt the entire collaborative editor in one s
 
 ### Phase 1 — Terminal foundation
 
-- Create a minimal C terminal application.
+- Create a minimal Rust terminal application.
 - Read keyboard input.
 - Display a text buffer and cursor.
 - Handle terminal resize and clean terminal restoration.
@@ -234,7 +229,7 @@ Implement incrementally. Do not attempt the entire collaborative editor in one s
 
 **Deliverable:** a tested Rope library integrated with the editor buffer.
 
-The current Makefile uses `src/*.c`, which does not include sources nested under `src/rope/`. A later implementation step must explicitly add the Rope source to the application build and provide a Rope-only test target that does not link `-lncursesw`.
+Cargo builds the Rust modules and runs their tests.
 
 ### Phase 3 — Modal editor
 
@@ -323,9 +318,9 @@ When working in this repository:
 1. Read this file and inspect the repository before making changes.
 2. Summarize the existing implementation before proposing modifications.
 3. Work in small, reviewable steps.
-4. Use C for implementation.
+4. Use Rust for implementation.
 5. Follow the module boundaries in the architecture.
-6. Write clear header files and document public functions.
+6. Document public Rust APIs and module contracts.
 7. Add tests alongside each core module.
 8. Compile with useful warnings enabled; fix warnings rather than hiding them.
 9. Do not introduce unnecessary dependencies.
@@ -586,7 +581,7 @@ The January 5 target is at least 50% verified progress, not merely 50% implement
 
 The roadmap should aim to produce a demonstrable vertical slice by the interim deadline. Based on repository findings, evaluate whether this should include:
 
-- A working C build and launch process.
+- A working Rust build and launch process.
 - A usable terminal editor shell.
 - Core Rope operations with tests.
 - Basic modal editing.
