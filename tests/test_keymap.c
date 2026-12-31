@@ -89,7 +89,8 @@ static void test_normal_mode(void)
                   MODAL_ACTION_MOVE_UP, '\0');
     expect_action(KEYMAP_MODE_NORMAL, KEY_EVENT_DOWN, 0,
                   MODAL_ACTION_MOVE_DOWN, '\0');
-    expect_noop(KEYMAP_MODE_NORMAL, KEY_EVENT_CHAR, 'q');
+    expect_action(KEYMAP_MODE_NORMAL, KEY_EVENT_CHAR, 'q',
+              MODAL_ACTION_QUIT, '\0');
     expect_noop(KEYMAP_MODE_NORMAL, KEY_EVENT_ESCAPE, 0);
     expect_noop(KEYMAP_MODE_NORMAL, KEY_EVENT_ENTER, 0);
     expect_noop(KEYMAP_MODE_NORMAL, KEY_EVENT_BACKSPACE, 0);

@@ -3,44 +3,22 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cursor.h"
+#include "engine.h"
+#include "keymap.h"
 #include "ui.h"
-
 extern volatile sig_atomic_t interrupted;
 
-#define MAX_TEXT 4096
+
 #define MAX_COMMAND 64
 #define STATUS_CAPACITY 128
 
-typedef enum {
-    NORMAL_MODE,
-    INSERT_MODE,
-    COMMAND_MODE
-} EditorMode;
-
-typedef enum {
-    EVENT_NONE,
-    EVENT_CHARACTER,
-    EVENT_ESCAPE,
-    EVENT_ENTER,
-    EVENT_BACKSPACE,
-    EVENT_LEFT,
-    EVENT_RIGHT,
-    EVENT_UP,
-    EVENT_DOWN,
-    EVENT_RESIZE
-} InputEventType;
-
-typedef struct {
-    InputEventType type;
-    int character;
-} InputEvent;
-
 static int terminal_initialized;
 
-static UiResult read_input_event(InputEvent *event)
+static UiResult read_input_event(KeyEvent *event)
 {
     int character;
 
@@ -48,53 +26,62 @@ static UiResult read_input_event(InputEvent *event)
         return UI_ERR_ARGUMENT;
     }
 
-    event->type = EVENT_NONE;
-    event->character = 0;
+    event->type = KEY_EVENT_NONE;
+    event->code = 0;
+
     character = getch();
+
     if (character == ERR) {
         return UI_ERR_TERMINAL_INPUT;
     }
 
     switch (character) {
         case KEY_RESIZE:
-            event->type = EVENT_RESIZE;
+            event->type = KEY_EVENT_RESIZE;
             break;
+
         case 27:
-            event->type = EVENT_ESCAPE;
+            event->type = KEY_EVENT_ESCAPE;
             break;
+
         case '\n':
         case '\r':
         case KEY_ENTER:
-            event->type = EVENT_ENTER;
+            event->type = KEY_EVENT_ENTER;
             break;
+
         case KEY_BACKSPACE:
         case 127:
         case 8:
-            event->type = EVENT_BACKSPACE;
+            event->type = KEY_EVENT_BACKSPACE;
             break;
+
         case KEY_LEFT:
-            event->type = EVENT_LEFT;
+            event->type = KEY_EVENT_LEFT;
             break;
+
         case KEY_RIGHT:
-            event->type = EVENT_RIGHT;
+            event->type = KEY_EVENT_RIGHT;
             break;
+
         case KEY_UP:
-            event->type = EVENT_UP;
+            event->type = KEY_EVENT_UP;
             break;
+
         case KEY_DOWN:
-            event->type = EVENT_DOWN;
+            event->type = KEY_EVENT_DOWN;
             break;
+
         default:
             if (character >= 0 && character <= 255) {
-                event->type = EVENT_CHARACTER;
-                event->character = character;
+                event->type = KEY_EVENT_CHAR;
+                event->code = character;
             }
             break;
     }
 
     return UI_OK;
 }
-
 static UiResult offset_to_position(const char *text, size_t length,
                                    size_t offset, size_t *line,
                                    size_t *column)
@@ -147,7 +134,7 @@ static UiResult write_line(int row, const char *text, int max_x)
 
 static UiResult render_frame(const char *text, size_t length,
                              const char *command, size_t command_length,
-                             const char *status_message, EditorMode mode,
+                             const char *status_message, KeymapMode mode,
                              size_t cursor, size_t *view_top,
                              int *screen_height, int *screen_width,
                              size_t *cursor_line, size_t *cursor_column,
@@ -199,11 +186,11 @@ static UiResult render_frame(const char *text, size_t length,
         return UI_ERR_TERMINAL_RENDER;
     }
 
-    if (mode == NORMAL_MODE) {
+    if (mode == KEYMAP_MODE_NORMAL) {
         if (write_line(1, "-- NORMAL MODE --", *screen_width) != UI_OK) {
             return UI_ERR_TERMINAL_RENDER;
         }
-    } else if (mode == INSERT_MODE) {
+    } else if (mode == KEYMAP_MODE_INSERT) {
         if (write_line(1, "-- INSERT MODE --", *screen_width) != UI_OK) {
             return UI_ERR_TERMINAL_RENDER;
         }
@@ -229,7 +216,7 @@ static UiResult render_frame(const char *text, size_t length,
         }
     }
 
-    if (mode == COMMAND_MODE) {
+    if (mode == KEYMAP_MODE_COMMAND) {
         if (mvaddch(*screen_height - 1, 0, ':') == ERR ||
             mvaddnstr(*screen_height - 1, 1, command,
                       *screen_width - 2) == ERR) {
@@ -246,7 +233,7 @@ static UiResult render_frame(const char *text, size_t length,
         }
     }
 
-    if (mode == COMMAND_MODE) {
+    if (mode == KEYMAP_MODE_COMMAND) {
         size_t requested_x = command_length + 1;
         int cursor_x = requested_x < (size_t)*screen_width
                            ? (int)requested_x
@@ -302,161 +289,245 @@ UiResult ui_shutdown(void)
 
 UiResult ui_run(void)
 {
-    EditorMode mode = NORMAL_MODE;
-    char text[MAX_TEXT] = "";
+    Document *doc = NULL;
+    KeymapMode mode = KEYMAP_MODE_NORMAL;
     char command[MAX_COMMAND] = "";
     char status_message[STATUS_CAPACITY] = "Welcome to Clementine!";
-    size_t length = 0;
     size_t cursor = 0;
     size_t view_top = 0;
     size_t command_length = 0;
+    uint64_t request_id = 1;
+    const uint64_t client_id = 1;
     int screen_height;
     int screen_width;
+    UiResult ui_result = UI_OK;
+    EngineResult engine_result;
 
     if (!terminal_initialized) {
         return UI_ERR_STATE;
     }
 
+    engine_result = document_create(&doc);
+    if (engine_result != ENGINE_OK) {
+        return UI_ERR_STATE;
+    }
+
     while (!interrupted) {
+        char *text = NULL;
+        size_t length = 0;
         size_t cursor_line;
         size_t cursor_column;
         size_t visible_rows;
-        InputEvent event;
-        UiResult result = render_frame(text, length, command,
-                                       command_length, status_message, mode,
-                                       cursor, &view_top, &screen_height,
-                                       &screen_width, &cursor_line,
-                                       &cursor_column, &visible_rows);
-        if (result != UI_OK) {
-            return result;
+        KeyEvent event;
+        ModalAction action;
+        UiResult result;
+
+        engine_result = document_serialize(doc, &text, &length);
+        if (engine_result != ENGINE_OK) {
+            ui_result = UI_ERR_STATE;
+            goto cleanup;
         }
 
-        if (visible_rows == 0) {
-            result = read_input_event(&event);
-            if (result != UI_OK) {
-                return interrupted ? UI_OK : result;
-            }
-            if (event.type == EVENT_RESIZE && clearok(stdscr, TRUE) == ERR) {
-                return UI_ERR_TERMINAL_RENDER;
-            }
-            continue;
+        result = render_frame(text, length, command, command_length,
+                              status_message, mode, cursor, &view_top,
+                              &screen_height, &screen_width, &cursor_line,
+                              &cursor_column, &visible_rows);
+
+        if (result != UI_OK) {
+            free(text);
+            ui_result = result;
+            goto cleanup;
         }
 
         result = read_input_event(&event);
         if (result != UI_OK) {
-            return interrupted ? UI_OK : result;
+            free(text);
+            ui_result = interrupted ? UI_OK : result;
+            goto cleanup;
         }
-        if (event.type == EVENT_RESIZE) {
+
+        if (event.type == KEY_EVENT_RESIZE) {
             if (clearok(stdscr, TRUE) == ERR) {
-                return UI_ERR_TERMINAL_RENDER;
+                free(text);
+                ui_result = UI_ERR_TERMINAL_RENDER;
+                goto cleanup;
             }
+            free(text);
             continue;
         }
 
-        if (mode == NORMAL_MODE) {
-            if (event.type == EVENT_CHARACTER) {
-                switch (event.character) {
-                    case 'i':
-                        mode = INSERT_MODE;
-                        (void)snprintf(status_message,
-                                       sizeof(status_message),
-                                       "INSERT mode - type text");
-                        break;
-                    case ':':
-                        mode = COMMAND_MODE;
-                        command_length = 0;
-                        command[0] = '\0';
-                        break;
-                    case 'h':
-                        if (cursor > 0 && text[cursor - 1] != '\n') {
-                            cursor--;
-                        }
-                        break;
-                    case 'l':
-                        if (cursor < length && text[cursor] != '\n') {
-                            cursor++;
-                        }
-                        break;
-                    case 'j':
-                        (void)cursor_move_vertical(text, length, cursor, 1, &cursor);
-                        break;
-                    case 'k':
-                        (void)cursor_move_vertical(text, length, cursor, -1, &cursor);
-                        break;
-                    case 'q':
-                        return UI_OK;
-                    default:
-                        break;
-                }
+        if (visible_rows == 0) {
+            free(text);
+            continue;
+        }
+
+        if (keymap_translate(mode, &event, &action) != KEYMAP_OK) {
+            free(text);
+            ui_result = UI_ERR_STATE;
+            goto cleanup;
+        }
+
+        switch (action.type) {
+        case MODAL_ACTION_NONE:
+            break;
+
+        case MODAL_ACTION_QUIT:
+            free(text);
+            goto cleanup;
+
+        case MODAL_ACTION_ENTER_INSERT:
+            mode = KEYMAP_MODE_INSERT;
+            (void)snprintf(status_message, sizeof(status_message),
+                           "INSERT mode - type text");
+            break;
+
+        case MODAL_ACTION_ENTER_COMMAND:
+            mode = KEYMAP_MODE_COMMAND;
+            command_length = 0;
+            command[0] = '\0';
+            break;
+
+        case MODAL_ACTION_ENTER_NORMAL:
+            mode = KEYMAP_MODE_NORMAL;
+            (void)snprintf(status_message, sizeof(status_message),
+                           "NORMAL mode");
+            break;
+
+        case MODAL_ACTION_MOVE_LEFT:
+            if (cursor > 0 && text[cursor - 1] != '\n') {
+                cursor--;
             }
-        } else if (mode == INSERT_MODE) {
-            if (event.type == EVENT_ESCAPE) {
-                mode = NORMAL_MODE;
-                (void)snprintf(status_message, sizeof(status_message),
-                               "NORMAL mode");
-            } else if (event.type == EVENT_LEFT) {
-                if (cursor > 0) {
-                    cursor--;
-                }
-            } else if (event.type == EVENT_RIGHT) {
-                if (cursor < length) {
-                    cursor++;
-                }
-            } else if (event.type == EVENT_UP) {
-                (void)cursor_move_vertical(text, length, cursor, -1, &cursor);
-            } else if (event.type == EVENT_DOWN) {
-                (void)cursor_move_vertical(text, length, cursor, 1, &cursor);
-            } else if (event.type == EVENT_BACKSPACE) {
-                if (cursor > 0 && cursor <= length) {
-                    memmove(&text[cursor - 1], &text[cursor],
-                            length - cursor + 1);
-                    cursor--;
-                    length--;
-                }
-            } else if (event.type == EVENT_ENTER && cursor <= length &&
-                       length < sizeof(text) - 1) {
-                memmove(&text[cursor + 1], &text[cursor],
-                        length - cursor + 1);
-                text[cursor] = '\n';
+            break;
+
+        case MODAL_ACTION_MOVE_RIGHT:
+            if (cursor < length && text[cursor] != '\n') {
                 cursor++;
-                length++;
-            } else if (event.type == EVENT_CHARACTER &&
-                       event.character >= 32 && event.character <= 126 &&
-                       cursor <= length && length < sizeof(text) - 1) {
-                memmove(&text[cursor + 1], &text[cursor],
-                        length - cursor + 1);
-                text[cursor] = (char)event.character;
-                cursor++;
-                length++;
             }
-        } else if (mode == COMMAND_MODE) {
-            if (event.type == EVENT_ESCAPE) {
-                mode = NORMAL_MODE;
-                command_length = 0;
-                command[0] = '\0';
-            } else if (event.type == EVENT_BACKSPACE) {
-                if (command_length > 0) {
-                    command_length--;
-                    command[command_length] = '\0';
-                }
-            } else if (event.type == EVENT_ENTER) {
-                if (strcmp(command, "q") == 0 ||
-                    strcmp(command, "q!") == 0) {
-                    return UI_OK;
-                }
+            break;
+
+        case MODAL_ACTION_MOVE_UP:
+            (void)cursor_move_vertical(text, length, cursor, -1, &cursor);
+            break;
+
+        case MODAL_ACTION_MOVE_DOWN:
+            (void)cursor_move_vertical(text, length, cursor, 1, &cursor);
+            break;
+
+        case MODAL_ACTION_INSERT_CHAR:
+        case MODAL_ACTION_INSERT_NEWLINE:
+        case MODAL_ACTION_DELETE_BACKWARD:
+        {
+            EditOperation operation;
+            EditResult edit_result;
+            uint64_t revision;
+            size_t mapped_cursor;
+            char payload[1];
+
+            if (action.type == MODAL_ACTION_DELETE_BACKWARD &&
+                cursor == 0) {
+                break;
+            }
+
+            memset(&operation, 0, sizeof(operation));
+
+            if (document_revision(doc, &revision) != ENGINE_OK) {
                 (void)snprintf(status_message, sizeof(status_message),
-                               "Error: Unknown command");
-                command_length = 0;
-                command[0] = '\0';
-                mode = NORMAL_MODE;
-            } else if (event.type == EVENT_CHARACTER &&
-                       event.character >= 32 && event.character <= 126 &&
-                       command_length < sizeof(command) - 1) {
-                command[command_length++] = (char)event.character;
+                               "Error: Could not read document revision");
+                break;
+            }
+
+            operation.client_id = client_id;
+            operation.request_id = request_id;
+            operation.base_revision = revision;
+
+            if (action.type == MODAL_ACTION_DELETE_BACKWARD) {
+                operation.kind = EDIT_OP_DELETE;
+                operation.start = cursor - 1;
+                operation.end = cursor;
+            } else {
+                operation.kind = EDIT_OP_INSERT;
+                operation.start = cursor;
+                operation.end = cursor;
+                payload[0] = action.type == MODAL_ACTION_INSERT_NEWLINE
+                                 ? '\n' : action.ch;
+                operation.payload = payload;
+                operation.payload_length = 1;
+            }
+
+            engine_result = engine_map_cursor(
+                &operation, length, cursor, CURSOR_RIGHT, &mapped_cursor);
+
+            if (engine_result != ENGINE_OK) {
+                (void)snprintf(status_message, sizeof(status_message),
+                               "Error: %s",
+                               engine_error_message(engine_result));
+                break;
+            }
+
+            engine_result = engine_apply(doc, &operation, &edit_result);
+
+            if (engine_result != ENGINE_OK) {
+                (void)snprintf(status_message, sizeof(status_message),
+                               "Error: %s",
+                               engine_error_message(engine_result));
+                break;
+            }
+
+            cursor = mapped_cursor;
+            request_id++;
+
+            (void)snprintf(status_message, sizeof(status_message),
+                           "Document updated");
+            break;
+        }
+
+        case MODAL_ACTION_COMMAND_APPEND:
+            if (command_length < sizeof(command) - 1) {
+                command[command_length++] = action.ch;
                 command[command_length] = '\0';
             }
+            break;
+
+        case MODAL_ACTION_COMMAND_BACKSPACE:
+            if (command_length > 0) {
+                command_length--;
+                command[command_length] = '\0';
+            }
+            break;
+
+        case MODAL_ACTION_COMMAND_CANCEL:
+            mode = KEYMAP_MODE_NORMAL;
+            command_length = 0;
+            command[0] = '\0';
+            break;
+
+        case MODAL_ACTION_COMMAND_SUBMIT:
+            if (strcmp(command, "q") == 0 ||
+                strcmp(command, "q!") == 0) {
+                free(text);
+                goto cleanup;
+            }
+
+            (void)snprintf(status_message, sizeof(status_message),
+                           "Error: Unknown command");
+            command_length = 0;
+            command[0] = '\0';
+            mode = KEYMAP_MODE_NORMAL;
+            break;
+
+        case MODAL_ACTION_RESIZE:
+            if (clearok(stdscr, TRUE) == ERR) {
+                free(text);
+                ui_result = UI_ERR_TERMINAL_RENDER;
+                goto cleanup;
+            }
+            break;
         }
+
+        free(text);
     }
 
-    return UI_OK;
+cleanup:
+    document_destroy(doc);
+    return ui_result;
 }

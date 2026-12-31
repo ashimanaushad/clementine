@@ -28,6 +28,9 @@ static void translate_normal(const KeyEvent *event, ModalAction *action)
             case 'k':
                 set_action(action, MODAL_ACTION_MOVE_UP, '\0');
                 break;
+            case 'q':
+                set_action(action, MODAL_ACTION_QUIT, '\0');
+                break;
             default:
                 break;
         }

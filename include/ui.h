@@ -29,7 +29,8 @@ UiResult ui_init(void);
 UiResult ui_shutdown(void);
 
 /*
- * Runs the main TUI event loop using internally owned, fixed-size buffers.
+ * Runs the main TUI event loop using an internally owned Editing Engine
+ * document. The UI owns the document for the duration of this call.
  * Requires a successful ui_init() call. Returns UI_OK on normal quit or
  * SIGINT, and a UI_ERR_* result when input or rendering fails.
  */
