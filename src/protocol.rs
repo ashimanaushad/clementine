@@ -459,3 +459,89 @@ pub fn decode_server(bytes: &[u8]) -> Result<Frame<ServerMessage>, CodecError> {
         message,
     })
 }
+/// Direction of a stream of complete protocol messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    ClientToServer,
+    ServerToClient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedFrame {
+    Client(Frame<ClientMessage>),
+    Server(Frame<ServerMessage>),
+}
+
+/// Incrementally decodes a stream of known-valid frames in memory.
+///
+/// Feed arbitrary chunks with `push`, then call `finish` at EOF. Discard the
+/// decoder after an error. This is a serialization utility for trusted input;
+/// it does not implement the protocol's full validation or session policy.
+#[derive(Debug)]
+pub struct FrameDecoder {
+    direction: Direction,
+    pending: Vec<u8>,
+    frame_len: Option<usize>,
+}
+
+impl FrameDecoder {
+    pub fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            pending: Vec::new(),
+            frame_len: None,
+        }
+    }
+
+    pub fn push(&mut self, mut input: &[u8]) -> Result<Vec<DecodedFrame>, CodecError> {
+        let mut frames = Vec::new();
+        loop {
+            let target = self.frame_len.unwrap_or(HEADER_BYTES);
+            let remaining = target
+                .checked_sub(self.pending.len())
+                .ok_or(CodecError::InvalidFormat)?;
+            let count = remaining.min(input.len());
+            let part = input.get(..count).ok_or(CodecError::Incomplete)?;
+            self.pending.extend_from_slice(part);
+            input = input.get(count..).ok_or(CodecError::Incomplete)?;
+
+            if self.pending.len() < target {
+                break;
+            }
+
+            if self.frame_len.is_none() {
+                let mut header = Reader(&self.pending);
+                header.take(16)?;
+                let body_len =
+                    usize::try_from(header.u32()?).map_err(|_| CodecError::LengthConversion)?;
+                self.frame_len = Some(
+                    HEADER_BYTES
+                        .checked_add(body_len)
+                        .ok_or(CodecError::LengthConversion)?,
+                );
+                continue;
+            }
+
+            let frame = match self.direction {
+                Direction::ClientToServer => DecodedFrame::Client(decode_client(&self.pending)?),
+                Direction::ServerToClient => DecodedFrame::Server(decode_server(&self.pending)?),
+            };
+            frames.push(frame);
+            self.pending.clear();
+            self.frame_len = None;
+            if input.is_empty() {
+                break;
+            }
+        }
+        Ok(frames)
+    }
+
+    /// Report whether EOF falls between frames.
+    pub fn finish(self) -> Result<(), CodecError> {
+        if self.pending.is_empty() {
+            Ok(())
+        } else {
+            Err(CodecError::Incomplete)
+        }
+    }
+}

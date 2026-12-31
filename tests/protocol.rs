@@ -213,6 +213,73 @@ fn engine_error_mapping_and_wire_codes() {
     }
 }
 #[test]
+fn stream_accepts_every_split_and_coalesced_frames() {
+    let frames = [
+        Frame {
+            request_id: 1,
+            message: ClientMessage::Hello,
+        },
+        Frame {
+            request_id: 2,
+            message: ClientMessage::Leave,
+        },
+        Frame {
+            request_id: 3,
+            message: ClientMessage::Edit {
+                base_revision: 0,
+                operation: operation(Kind::Insert, "é\r\n"),
+            },
+        },
+    ];
+    let bytes: Vec<u8> = frames
+        .iter()
+        .flat_map(|f| encode_client(f).unwrap())
+        .collect();
+    let expected: Vec<_> = frames.into_iter().map(DecodedFrame::Client).collect();
+    for split in 0..=bytes.len() {
+        let mut decoder = FrameDecoder::new(Direction::ClientToServer);
+        let mut decoded = decoder.push(&bytes[..split]).unwrap();
+        decoded.extend(decoder.push(&bytes[split..]).unwrap());
+        assert_eq!(decoded, expected);
+        assert_eq!(decoder.finish(), Ok(()));
+    }
+    let mut decoder = FrameDecoder::new(Direction::ClientToServer);
+    let mut decoded = Vec::new();
+    for byte in &bytes {
+        decoded.extend(decoder.push(std::slice::from_ref(byte)).unwrap());
+    }
+    assert_eq!(decoded, expected);
+    assert_eq!(decoder.finish(), Ok(()));
+}
+
+#[test]
+fn stream_server_and_eof() {
+    let frame = Frame {
+        request_id: 0,
+        message: ServerMessage::Cursor {
+            client_id: 4,
+            revision: 2,
+            position: 8,
+        },
+    };
+    let bytes = encode_server(&frame).unwrap();
+    let mut decoder = FrameDecoder::new(Direction::ServerToClient);
+    assert_eq!(
+        decoder.push(&bytes).unwrap(),
+        vec![DecodedFrame::Server(frame)]
+    );
+    assert_eq!(decoder.finish(), Ok(()));
+    assert_eq!(
+        FrameDecoder::new(Direction::ServerToClient).finish(),
+        Ok(())
+    );
+    for end in [1, HEADER_BYTES - 1, HEADER_BYTES, bytes.len() - 1] {
+        let mut decoder = FrameDecoder::new(Direction::ServerToClient);
+        assert!(decoder.push(&bytes[..end]).unwrap().is_empty());
+        assert_eq!(decoder.finish(), Err(CodecError::Incomplete));
+    }
+}
+#[test]
 fn wire_size_constants_match_layouts() {
     assert_eq!(HEADER_BYTES, 20);
     assert_eq!(
@@ -272,6 +339,13 @@ fn maximum_accepted_edit_and_update_round_trip() {
     let encoded = encode_server(&update).unwrap();
     assert_eq!(encoded.len(), PROTOCOL_MAX_FRAME_BYTES);
     assert_eq!(decode_server(&encoded).unwrap(), update);
+    let mut decoder = FrameDecoder::new(Direction::ServerToClient);
+    let mut frames = Vec::new();
+    for chunk in encoded.chunks(4093) {
+        frames.extend(decoder.push(chunk).unwrap());
+    }
+    assert_eq!(frames, vec![DecodedFrame::Server(update)]);
+    assert_eq!(decoder.finish(), Ok(()));
 }
 
 #[test]
