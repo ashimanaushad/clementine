@@ -1,7 +1,7 @@
 # P5.1 Minimal Modal Keymap
 
 This document specifies the library-agnostic keyboard-to-intent boundary for
-Normal, Insert, and Command modes. `keymap_translate()` maps a mode and
+Normal, Insert, and Command modes. `keymap::translate()` maps a mode and
 normalized `KeyEvent` to one `ModalAction`. It does not know about ncurses,
 Rope, Documents, cursor positions, or document mutation. The controller applies
 edit intents and handles mode state, command-buffer state, resize, status, and
@@ -22,8 +22,7 @@ quit.
 | Resize | Resize action; preserve all editor state |
 
 Sticky `desired_column` is deferred. Bare `q` is deliberately unbound; use
-`:q` or `:q!`. The legacy mock `src/ui.c` still exits on bare `q` until P5.2
-wires in this keymap. Deferred Normal bindings: `a`, `A`, `I`, `o`, `O`, `x`,
+`:q` or `:q!`. Deferred Normal bindings: `a`, `A`, `I`, `o`, `O`, `x`,
 `dd`, `0`, `$`, `w`, `b`, `u`, `Ctrl-r`, and Delete.
 
 ## Insert mode
@@ -46,7 +45,7 @@ recognized Enter key is normalized to insertion of LF.
 
 P5.1 accepts ASCII only. `getch()` can return UTF-8 as separate raw bytes;
 bytes `128..255` therefore produce no insert intent and must never be passed
-individually to `engine_apply()`. Wide-character input through `get_wch()` or a
+individually to `Document::apply()`. Wide-character input through `get_wch()` or a
 UTF-8 input accumulator is deferred. Backspace still has to find the previous
 code-point boundary because a loaded document may already contain UTF-8; it
 must not delete `[cursor-1, cursor)` blindly. Combining marks are individual
@@ -82,10 +81,10 @@ on terminal parsing and `ESCDELAY`; unknown/stray input is a no-op. This also
 applies over SSH.
 
 The processor emits typed intents only. The controller resolves document
-positions, applies `EditOperation` through `engine_apply()`, maps cursors with
-`engine_map_cursor()`, and handles status and quit. Resize must not change mode,
+positions, applies `EditOperation` through `Document::apply()`, maps cursors with
+`engine::map_cursor()`, and handles status and quit. Resize must not change mode,
 clear command text, drop edits, or insert bytes, including when zero rows are
-visible. SIGINT stays out-of-band in `main.c`; it returns process status 130.
+visible. SIGINT stays out-of-band in `src/ui.rs`; it returns process status 130.
 NUL and raw control bytes are never insert intents (`ENGINE_ERR_NUL` applies to
 NUL; engine offsets and edit endpoints must also remain UTF-8 boundaries).
 
@@ -96,8 +95,6 @@ with valid cursor offsets in `[0, length]`.
 
 ## Regression and deferred integration
 
-Once P5.2 wires the processor into `src/ui.c`, the existing smoke-test input
-`i` + 4300 `a` bytes + Escape + `:` + 100 `x` bytes + `\r:q\r` remains valid
-and should exit with status 0. Input and command overflow are ignored safely.
-P5.1 does not wire the processor into the TUI, decode multibyte keyboard input,
-implement code-point cursor helpers, or change the legacy mock UI behavior.
+The PTY smoke test exercises startup, large input, command limits and quit.
+The Rust adapter retains ASCII keyboard input; existing UTF-8 text is moved
+and deleted at code-point boundaries.
