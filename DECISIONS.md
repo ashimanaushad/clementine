@@ -47,9 +47,9 @@ uses explicit left or right affinity. See the Rust module APIs for signatures.
 
 ## 7. IPC Protocol Format
 - Use a binary message format.
-- Use a 4-byte length prefix.
+- Use the 20-byte fixed header in `docs/PROTOCOL.md`. Its embedded u32 length counts payload bytes; there is no outer prefix.
 - Include protocol version and message type.
-- Maximum message body size: 1 MiB.
+- Maximum message body size: 1 MiB including metadata. Snapshot and edit text limits are derived from their fixed fields.
 - Do not transmit native memory layouts.
 - Encode payload fields explicitly.
 
@@ -60,11 +60,10 @@ uses explicit left or right affinity. See the Rust module APIs for signatures.
 - Include client ID in cursor updates.
 
 ## 9. Cursor Position
-- Represent cursor position using line and column.
-- Both values are zero-based.
-- Rope edit offsets are UTF-8 byte offsets; this does not finalize the cursor column unit.
+- Wire cursors use zero-based UTF-8 byte offsets at a specified revision.
+- Display line/column units remain a separate UI decision.
 - Every cursor update includes the sender's client ID.
-- Exact column unit must be finalized before implementation.
+- See `docs/PROTOCOL.md` for cursor validation and stale-report handling.
 
 ## 10. Session Process Architecture
 - Use a single-threaded event loop initially.
@@ -76,7 +75,7 @@ uses explicit left or right affinity. See the Rust module APIs for signatures.
 - Every document change increments a revision number.
 - Every edit request includes the revision the client is working from.
 - Reject requests with outdated revisions.
-- Tell the client to resynchronize with the latest revision.
+- Return the current revision in EDIT_REJECTED. Clients request a SNAPSHOT after a stale rejection or revision gap, subject to the v1 size limit.
 
 ## 12. Session Discovery
 - Initial socket path: `/tmp/clementine.sock`.
