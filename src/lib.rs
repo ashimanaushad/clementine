@@ -7,3 +7,5 @@ pub mod text_position;
 pub mod ui;
 
 pub mod transport;
+
+pub mod socket;
