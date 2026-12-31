@@ -21,6 +21,10 @@ $(TARGET): $(SOURCES) $(ROPE_SOURCE) $(HEADERS)
 test: $(TARGET)
 	CLEMENTINE_BIN=$(abspath $(TARGET)) python3 tests/smoke_test.py
 
+.PHONY: test-ui
+test-ui: $(TARGET)
+	CLEMENTINE_BIN=$(abspath $(TARGET)) python3 tests/test_ui.py
+
 debug: $(DEBUG_TARGET)
 
 $(DEBUG_TARGET): $(SOURCES) $(ROPE_SOURCE) $(HEADERS)
