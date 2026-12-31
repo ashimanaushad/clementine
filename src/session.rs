@@ -213,3 +213,434 @@ impl Session {
         }
     }
 }
+
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::protocol::{
+    decode_client, decode_server, encode_client, encode_server, CodecError, HEADER_BYTES,
+    PROTOCOL_MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+};
+use crate::socket::SocketGuard;
+use crate::transport::{read_full, write_full, ReadStatus, TransportError, WriteStatus};
+
+/// Errors from the socket session API.
+#[derive(Debug)]
+pub enum SessionIoError {
+    Io(io::Error),
+    Transport(TransportError),
+    Codec(CodecError),
+    Session(SessionError),
+    UnexpectedMessage,
+}
+
+impl From<io::Error> for SessionIoError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+impl From<TransportError> for SessionIoError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+impl From<CodecError> for SessionIoError {
+    fn from(error: CodecError) -> Self {
+        Self::Codec(error)
+    }
+}
+impl From<SessionError> for SessionIoError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+#[derive(Debug)]
+struct FrameReader {
+    header: [u8; HEADER_BYTES],
+    header_offset: usize,
+    frame: Option<Vec<u8>>,
+    body_offset: usize,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self {
+            header: [0; HEADER_BYTES],
+            header_offset: 0,
+            frame: None,
+            body_offset: 0,
+        }
+    }
+}
+
+impl FrameReader {
+    /// Read one frame, retaining partial transfers on nonblocking streams.
+    fn read(&mut self, stream: &mut UnixStream) -> Result<Option<Vec<u8>>, SessionIoError> {
+        if self.frame.is_none() {
+            match read_full(stream, &mut self.header, &mut self.header_offset)? {
+                ReadStatus::WouldBlock => return Ok(None),
+                ReadStatus::Eof => return Err(io::Error::from(ErrorKind::UnexpectedEof).into()),
+                ReadStatus::Complete => {}
+            }
+            let length = u32::from_be_bytes(self.header[16..20].try_into().unwrap());
+            let length = usize::try_from(length).map_err(|_| CodecError::LengthConversion)?;
+            if length > PROTOCOL_MAX_PAYLOAD_BYTES {
+                return Err(CodecError::InvalidFormat.into());
+            }
+            let mut frame = Vec::with_capacity(HEADER_BYTES + length);
+            frame.extend_from_slice(&self.header);
+            frame.resize(HEADER_BYTES + length, 0);
+            self.frame = Some(frame);
+        }
+        let frame = self.frame.as_mut().unwrap();
+        match read_full(stream, &mut frame[HEADER_BYTES..], &mut self.body_offset)? {
+            ReadStatus::WouldBlock => Ok(None),
+            ReadStatus::Eof => Err(io::Error::from(ErrorKind::UnexpectedEof).into()),
+            ReadStatus::Complete => {
+                self.header_offset = 0;
+                self.body_offset = 0;
+                Ok(self.frame.take())
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutFrame {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+#[derive(Debug)]
+struct Connection {
+    stream: UnixStream,
+    reader: FrameReader,
+    outgoing: VecDeque<OutFrame>,
+    client_id: Option<u64>,
+    closing: bool,
+}
+
+impl Connection {
+    fn queue(&mut self, frame: &Frame<ServerMessage>) -> Result<(), CodecError> {
+        self.outgoing.push_back(OutFrame {
+            bytes: encode_server(frame)?,
+            offset: 0,
+        });
+        Ok(())
+    }
+
+    fn fatal(&mut self, code: ErrorCode) {
+        let _ = self.queue(&Frame {
+            request_id: 0,
+            message: ServerMessage::Error {
+                code,
+                supported_version: PROTOCOL_VERSION,
+            },
+        });
+        self.closing = true;
+    }
+
+    fn flush(&mut self) -> Result<bool, TransportError> {
+        let mut progress = false;
+        while let Some(frame) = self.outgoing.front_mut() {
+            let before = frame.offset;
+            let status = write_full(&mut self.stream, &frame.bytes, &mut frame.offset)?;
+            progress |= before != frame.offset;
+            if status == WriteStatus::WouldBlock {
+                break;
+            }
+            self.outgoing.pop_front();
+        }
+        Ok(progress)
+    }
+}
+
+/// Single-threaded Unix socket session. The caller drives it with `step` or
+/// `run_until`. Binding never removes an existing path.
+#[derive(Debug)]
+pub struct SessionServer {
+    listener: SocketGuard,
+    path: PathBuf,
+    session: Session,
+    connections: Vec<Connection>,
+}
+
+impl SessionServer {
+    pub fn bind(path: impl AsRef<Path>, document: Document) -> Result<Self, SessionIoError> {
+        let path = path.as_ref().to_path_buf();
+        let listener = UnixListener::bind(&path)?;
+        if let Err(error) = listener.set_nonblocking(true) {
+            drop(listener);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        Ok(Self {
+            listener: SocketGuard::new(listener),
+            path,
+            session: Session::new(document),
+            connections: Vec::new(),
+        })
+    }
+
+    pub fn document(&self) -> &Document {
+        self.session.document()
+    }
+
+    fn deliver(&mut self, delivery: Delivery) {
+        for connection in &mut self.connections {
+            let Some(id) = connection.client_id else {
+                continue;
+            };
+            if connection.closing {
+                continue;
+            }
+            let matches = match delivery.audience {
+                Audience::Client(target) => id == target,
+                Audience::Joined => true,
+                Audience::PeersOf(sender) => id != sender,
+            };
+            if matches && connection.queue(&delivery.frame).is_err() {
+                connection.closing = true;
+            }
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        let connection = self.connections.remove(index);
+        if let Some(id) = connection.client_id {
+            if let Some(delivery) = self.session.leave(id) {
+                self.deliver(delivery);
+            }
+        }
+    }
+
+    /// Perform a bounded turn without waiting for any client.
+    pub fn step(&mut self) -> Result<bool, SessionIoError> {
+        let mut progress = false;
+        for _ in 0..64 {
+            match self.listener.listener().accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true)?;
+                    self.connections.push(Connection {
+                        stream,
+                        reader: FrameReader::default(),
+                        outgoing: VecDeque::new(),
+                        client_id: None,
+                        closing: false,
+                    });
+                    progress = true;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let mut index = 0;
+        while index < self.connections.len() {
+            let mut remove = false;
+            for _ in 0..16 {
+                if self.connections[index].closing {
+                    break;
+                }
+                let connection = &mut self.connections[index];
+                let bytes = match connection.reader.read(&mut connection.stream) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => break,
+                    Err(_) => {
+                        remove = true;
+                        break;
+                    }
+                };
+                progress = true;
+                let frame = match decode_client(&bytes) {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        self.connections[index].fatal(ErrorCode::MalformedFrame);
+                        break;
+                    }
+                };
+                match (self.connections[index].client_id, frame.message) {
+                    (None, ClientMessage::Hello) => match self.session.join(frame.request_id) {
+                        Ok((id, welcome)) => {
+                            self.connections[index].client_id = Some(id);
+                            if self.connections[index].queue(&welcome.frame).is_err() {
+                                remove = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            self.connections[index].fatal(ErrorCode::LimitExceeded);
+                            break;
+                        }
+                    },
+                    (None, _) | (Some(_), ClientMessage::Hello) => {
+                        self.connections[index].fatal(ErrorCode::InvalidState);
+                        break;
+                    }
+                    (Some(_), ClientMessage::Leave) => {
+                        remove = true;
+                        break;
+                    }
+                    (Some(id), message) => {
+                        let deliveries = self.session.dispatch(
+                            id,
+                            Frame {
+                                request_id: frame.request_id,
+                                message,
+                            },
+                        )?;
+                        for delivery in deliveries {
+                            self.deliver(delivery);
+                        }
+                    }
+                }
+            }
+            if !remove {
+                match self.connections[index].flush() {
+                    Ok(wrote) => progress |= wrote,
+                    Err(_) => remove = true,
+                }
+                if self.connections[index].closing && self.connections[index].outgoing.is_empty() {
+                    remove = true;
+                }
+            }
+            if remove {
+                self.remove(index);
+                progress = true;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(progress)
+    }
+
+    pub fn run_until(&mut self, stop: &AtomicBool) -> Result<(), SessionIoError> {
+        while !stop.load(Ordering::Relaxed) {
+            if !self.step()? {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SessionServer {
+    fn drop(&mut self) {
+        self.connections.clear();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Blocking client for session requests. Set timeouts on the stream when
+/// driving it from tests or applications with bounded waits.
+#[derive(Debug)]
+pub struct SessionClient {
+    stream: UnixStream,
+    reader: FrameReader,
+}
+
+impl SessionClient {
+    pub fn connect(path: impl AsRef<Path>) -> Result<Self, SessionIoError> {
+        Ok(Self {
+            stream: UnixStream::connect(path)?,
+            reader: FrameReader::default(),
+        })
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), SessionIoError> {
+        Ok(self.stream.set_read_timeout(timeout)?)
+    }
+
+    pub fn send(&mut self, frame: Frame<ClientMessage>) -> Result<(), SessionIoError> {
+        let bytes = encode_client(&frame)?;
+        let mut offset = 0;
+        match write_full(&mut self.stream, &bytes, &mut offset)? {
+            WriteStatus::Complete => Ok(()),
+            WriteStatus::WouldBlock => Err(io::Error::from(ErrorKind::WouldBlock).into()),
+        }
+    }
+
+    pub fn hello(&mut self, request_id: u64) -> Result<(u64, u64, String), SessionIoError> {
+        self.send(Frame {
+            request_id,
+            message: ClientMessage::Hello,
+        })?;
+        match self.read_next()? {
+            Some(Frame {
+                request_id: response_id,
+                message:
+                    ServerMessage::Welcome {
+                        client_id,
+                        revision,
+                        document,
+                    },
+            }) if response_id == request_id => Ok((client_id, revision, document)),
+            _ => Err(SessionIoError::UnexpectedMessage),
+        }
+    }
+
+    pub fn send_edit(
+        &mut self,
+        request_id: u64,
+        base_revision: u64,
+        operation: crate::protocol::Operation,
+    ) -> Result<(), SessionIoError> {
+        self.send(Frame {
+            request_id,
+            message: ClientMessage::Edit {
+                base_revision,
+                operation,
+            },
+        })
+    }
+
+    pub fn send_cursor(
+        &mut self,
+        request_id: u64,
+        revision: u64,
+        position: u64,
+    ) -> Result<(), SessionIoError> {
+        self.send(Frame {
+            request_id,
+            message: ClientMessage::Cursor { revision, position },
+        })
+    }
+
+    pub fn send_resync(&mut self, request_id: u64) -> Result<(), SessionIoError> {
+        self.send(Frame {
+            request_id,
+            message: ClientMessage::ResyncRequest,
+        })
+    }
+
+    pub fn send_leave(&mut self, request_id: u64) -> Result<(), SessionIoError> {
+        self.send(Frame {
+            request_id,
+            message: ClientMessage::Leave,
+        })
+    }
+
+    pub fn read_next(&mut self) -> Result<Option<Frame<ServerMessage>>, SessionIoError> {
+        match self.reader.read(&mut self.stream) {
+            Ok(Some(bytes)) => Ok(Some(decode_server(&bytes)?)),
+            Ok(None) => Err(io::Error::from(ErrorKind::WouldBlock).into()),
+            Err(SessionIoError::Transport(TransportError::Io(error)))
+                if error.kind() == ErrorKind::UnexpectedEof && self.reader.header_offset == 0 =>
+            {
+                Ok(None)
+            }
+            Err(SessionIoError::Io(error))
+                if error.kind() == ErrorKind::UnexpectedEof && self.reader.header_offset == 0 =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}

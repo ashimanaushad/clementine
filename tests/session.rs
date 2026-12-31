@@ -91,3 +91,149 @@ fn no_op_and_cursor_delivery() {
     ));
     assert!(session.dispatch(second, cursor(1)).unwrap().is_empty());
 }
+
+#[cfg(unix)]
+mod sockets {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use clementine::engine::{Document, Kind};
+    use clementine::protocol::{ErrorCode, Operation, ServerMessage};
+    use clementine::session::{SessionClient, SessionServer};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Server {
+        dir: PathBuf,
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Server {
+        fn start() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "clementine-session-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("session.sock");
+            let mut server = SessionServer::bind(&path, Document::new()).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = thread::spawn(move || server.run_until(&thread_stop).unwrap());
+            Self {
+                dir,
+                path,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn client(&self) -> SessionClient {
+            let client = SessionClient::connect(&self.path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            client
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn operation(text: &str) -> Operation {
+        Operation {
+            kind: Kind::Insert,
+            start: 0,
+            end: 0,
+            text: text.into(),
+        }
+    }
+
+    fn next(client: &mut SessionClient) -> ServerMessage {
+        client.read_next().unwrap().unwrap().message
+    }
+
+    #[test]
+    fn two_clients_sync_while_another_frame_is_partial() {
+        let server = Server::start();
+        let mut partial = UnixStream::connect(&server.path).unwrap();
+        partial.write_all(b"CLM1\x00").unwrap();
+        let mut first = server.client();
+        let mut second = server.client();
+        assert_eq!(first.hello(1).unwrap(), (1, 0, String::new()));
+        assert_eq!(second.hello(1).unwrap(), (2, 0, String::new()));
+
+        second.send_edit(2, 0, operation("é")).unwrap();
+        assert!(matches!(
+            next(&mut second),
+            ServerMessage::EditOk {
+                revision: 1,
+                changed: true
+            }
+        ));
+        assert!(matches!(
+            next(&mut second),
+            ServerMessage::Update {
+                origin_client_id: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            next(&mut first),
+            ServerMessage::Update {
+                origin_client_id: 2,
+                ..
+            }
+        ));
+
+        first.send_edit(2, 0, operation("old")).unwrap();
+        assert!(matches!(
+            next(&mut first),
+            ServerMessage::EditRejected {
+                code: ErrorCode::StaleRevision,
+                current_revision: 1
+            }
+        ));
+        first.send_resync(3).unwrap();
+        assert!(
+            matches!(next(&mut first), ServerMessage::Snapshot { revision: 1, document } if document == "é")
+        );
+        first.send_cursor(4, 1, 2).unwrap();
+        assert!(matches!(
+            next(&mut second),
+            ServerMessage::Cursor {
+                client_id: 1,
+                position: 2,
+                ..
+            }
+        ));
+        first.send_leave(5).unwrap();
+        assert!(matches!(
+            next(&mut second),
+            ServerMessage::ClientLeft { client_id: 1 }
+        ));
+        second.send_edit(3, 1, operation("x")).unwrap();
+        assert!(matches!(
+            next(&mut second),
+            ServerMessage::EditOk {
+                revision: 2,
+                changed: true
+            }
+        ));
+    }
+}
