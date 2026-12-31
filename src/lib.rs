@@ -5,3 +5,5 @@ pub mod protocol;
 pub mod rope;
 pub mod text_position;
 pub mod ui;
+
+pub mod transport;
