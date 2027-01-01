@@ -235,6 +235,7 @@ pub enum SessionIoError {
     Transport(TransportError),
     Codec(CodecError),
     Session(SessionError),
+    Protocol(ErrorCode),
     UnexpectedMessage,
 }
 
@@ -287,10 +288,22 @@ impl FrameReader {
                 ReadStatus::Eof => return Err(io::Error::from(ErrorKind::UnexpectedEof).into()),
                 ReadStatus::Complete => {}
             }
+            // Validate the envelope before waiting for the declared body.
+            if self.header[..4] != crate::protocol::MAGIC {
+                return Err(CodecError::InvalidFormat.into());
+            }
+            let version = u16::from_be_bytes(self.header[4..6].try_into().unwrap());
+            if version != PROTOCOL_VERSION {
+                return Err(SessionIoError::Protocol(ErrorCode::VersionMismatch));
+            }
             let length = u32::from_be_bytes(self.header[16..20].try_into().unwrap());
             let length = usize::try_from(length).map_err(|_| CodecError::LengthConversion)?;
             if length > PROTOCOL_MAX_PAYLOAD_BYTES {
-                return Err(CodecError::InvalidFormat.into());
+                return Err(SessionIoError::Protocol(ErrorCode::FrameTooLarge));
+            }
+            let tag = u16::from_be_bytes(self.header[6..8].try_into().unwrap());
+            if !(1..=12).contains(&tag) {
+                return Err(SessionIoError::Protocol(ErrorCode::UnknownType));
             }
             let mut frame = Vec::with_capacity(HEADER_BYTES + length);
             frame.extend_from_slice(&self.header);
@@ -452,6 +465,10 @@ impl SessionServer {
                 let bytes = match connection.reader.read(&mut connection.stream) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => break,
+                    Err(SessionIoError::Protocol(code)) => {
+                        self.connections[index].fatal(code);
+                        break;
+                    }
                     Err(_) => {
                         remove = true;
                         break;
