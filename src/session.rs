@@ -360,7 +360,11 @@ impl Connection {
 
     fn flush(&mut self) -> Result<bool, TransportError> {
         let mut progress = false;
-        while let Some(frame) = self.outgoing.front_mut() {
+        // Bound each turn so a busy connection cannot delay the stop check.
+        for _ in 0..16 {
+            let Some(frame) = self.outgoing.front_mut() else {
+                break;
+            };
             let before = frame.offset;
             let status = write_full(&mut self.stream, &frame.bytes, &mut frame.offset)?;
             progress |= before != frame.offset;
@@ -377,8 +381,8 @@ impl Connection {
 /// `run_until`. Binding never removes an existing path.
 #[derive(Debug)]
 pub struct SessionServer {
-    listener: SocketGuard,
-    path: PathBuf,
+    listener: Option<SocketGuard>,
+    path: Option<PathBuf>,
     session: Session,
     connections: Vec<Connection>,
 }
@@ -393,8 +397,8 @@ impl SessionServer {
             return Err(error.into());
         }
         Ok(Self {
-            listener: SocketGuard::new(listener),
-            path,
+            listener: Some(SocketGuard::new(listener)),
+            path: Some(path),
             session: Session::new(document),
             connections: Vec::new(),
         })
@@ -434,9 +438,20 @@ impl SessionServer {
 
     /// Perform a bounded turn without waiting for any client.
     pub fn step(&mut self) -> Result<bool, SessionIoError> {
+        self.step_with_stop(None)
+    }
+
+    fn step_with_stop(&mut self, stop: Option<&AtomicBool>) -> Result<bool, SessionIoError> {
+        let stopping = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let Some(listener) = self.listener.as_ref() else {
+            return Ok(false);
+        };
         let mut progress = false;
         for _ in 0..64 {
-            match self.listener.listener().accept() {
+            if stopping() {
+                return Ok(progress);
+            }
+            match listener.listener().accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(true)?;
                     self.connections.push(Connection {
@@ -456,8 +471,14 @@ impl SessionServer {
 
         let mut index = 0;
         while index < self.connections.len() {
+            if stopping() {
+                return Ok(progress);
+            }
             let mut remove = false;
             for _ in 0..16 {
+                if stopping() {
+                    return Ok(progress);
+                }
                 if self.connections[index].closing {
                     break;
                 }
@@ -518,6 +539,9 @@ impl SessionServer {
                     }
                 }
             }
+            if stopping() {
+                return Ok(progress);
+            }
             if !remove {
                 match self.connections[index].flush() {
                     Ok(wrote) => progress |= wrote,
@@ -537,20 +561,45 @@ impl SessionServer {
         Ok(progress)
     }
 
-    pub fn run_until(&mut self, stop: &AtomicBool) -> Result<(), SessionIoError> {
-        while !stop.load(Ordering::Relaxed) {
-            if !self.step()? {
-                std::thread::sleep(Duration::from_millis(2));
+    /// Stop accepting clients, close all connections, and remove the socket.
+    /// Pending replies are discarded so shutdown never waits for a reader.
+    /// Calling this more than once is safe.
+    pub fn shutdown(&mut self) -> Result<(), SessionIoError> {
+        self.listener.take();
+        for connection in self.connections.drain(..) {
+            if let Some(id) = connection.client_id {
+                self.session.leave(id);
             }
         }
+        if let Some(path) = self.path.as_ref() {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.path = None;
+        }
         Ok(())
+    }
+
+    /// Run until stopped, then close the session even if a turn failed.
+    pub fn run_until(&mut self, stop: &AtomicBool) -> Result<(), SessionIoError> {
+        let result = (|| {
+            while self.listener.is_some() && !stop.load(Ordering::Relaxed) {
+                if !self.step_with_stop(Some(stop))? {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Ok(())
+        })();
+        let shutdown = self.shutdown();
+        result.and(shutdown)
     }
 }
 
 impl Drop for SessionServer {
     fn drop(&mut self) {
-        self.connections.clear();
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.shutdown();
     }
 }
 
@@ -659,5 +708,32 @@ impl SessionClient {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn flushing_yields_with_more_output_pending() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut connection = Connection {
+            stream,
+            reader: FrameReader::default(),
+            outgoing: (0..17)
+                .map(|_| OutFrame {
+                    bytes: vec![1],
+                    offset: 0,
+                })
+                .collect(),
+            client_id: None,
+            closing: false,
+        };
+        assert!(connection.flush().unwrap());
+        assert_eq!(connection.outgoing.len(), 1);
+        assert!(connection.flush().unwrap());
+        assert!(connection.outgoing.is_empty());
     }
 }

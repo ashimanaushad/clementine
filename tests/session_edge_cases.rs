@@ -208,3 +208,84 @@ fn server_can_start_and_stop_repeatedly_at_the_same_path() {
         assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     }
 }
+
+#[test]
+fn disconnect_does_not_stop_other_clients() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let first = join(&mut server, &dir);
+    let mut second = join(&mut server, &dir);
+    drop(first);
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::ClientLeft { client_id: 1 }
+    ));
+    second.write_all(&edit(0)).unwrap();
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::EditOk { .. }
+    ));
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::Update { .. }
+    ));
+    assert_eq!(server.document().serialize(), "é\n");
+}
+
+#[test]
+fn stop_closes_idle_partial_and_unread_connections() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+
+    let dir = TestDir::new();
+    // A large welcome cannot fit in the usual Unix socket send buffer.
+    let document = Document::from_bytes(&vec![b'x'; 900_000]).unwrap();
+    let mut server = SessionServer::bind(dir.socket(), document).unwrap();
+    let idle = connect(&dir);
+    let mut partial = connect(&dir);
+    partial.write_all(&hello()[..3]).unwrap();
+    let mut unread = connect(&dir);
+    unread.write_all(&hello()).unwrap();
+    server.step().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = server.run_until(&thread_stop);
+        let stopped = !server.step().unwrap();
+        let repeated = server.shutdown();
+        done_tx.send((result, stopped, repeated)).unwrap();
+    });
+    stop.store(true, Ordering::Relaxed);
+    let (result, stopped, repeated) = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("session shutdown exceeded deadline");
+    result.unwrap();
+    assert!(stopped);
+    repeated.unwrap();
+    worker.join().unwrap();
+    assert!(!dir.socket().exists());
+    // Closing the server must not require the peers to read their replies.
+    drop((idle, partial, unread));
+
+    let mut restarted = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let _client = join(&mut restarted, &dir);
+    restarted.shutdown().unwrap();
+    assert!(!dir.socket().exists());
+}
+
+#[test]
+fn shutdown_is_idempotent_and_does_not_remove_a_later_session() {
+    let dir = TestDir::new();
+    let mut first = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    first.shutdown().unwrap();
+    let mut second = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    first.shutdown().unwrap();
+    drop(first);
+    assert!(dir.socket().exists());
+    let _client = join(&mut second, &dir);
+}
