@@ -193,3 +193,14 @@ Automate with cargo test when the codec is implemented.
 - Test u64-to-usize conversion on the target width.
 - Test no-op acknowledgements, revision gaps, stale rejection and snapshots.
 - Test assigned client IDs, cursor revision handling and departure events.
+
+## Session shutdown
+
+The server uses one thread and nonblocking Unix sockets. A turn limits the
+number of accepts, incoming frames per connection, and outgoing frames per
+connection. The stop flag is checked during the turn as well as between turns.
+
+A disconnect removes the client once. An incomplete frame is discarded.
+Stopping the server closes the listener and all connections, discards pending
+replies, and removes the socket path. Shutdown never waits for clients to read
+or finish sending. The shutdown method is safe to call more than once.
