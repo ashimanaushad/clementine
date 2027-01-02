@@ -149,7 +149,7 @@ impl Session {
                 if self.document.len() > PROTOCOL_MAX_SNAPSHOT_DOC_BYTES {
                     deliveries.push(Self::reply(
                         id,
-                        request_id,
+                        0,
                         ServerMessage::Error {
                             code: ErrorCode::LimitExceeded,
                             supported_version: crate::protocol::PROTOCOL_VERSION,
@@ -573,6 +573,7 @@ impl SessionServer {
                 Audience::PeersOf(sender) => id != sender,
             };
             if matches {
+                let is_error = matches!(&delivery.frame.message, ServerMessage::Error { .. });
                 if pending_id.is_some() {
                     match encode_server(&delivery.frame) {
                         Ok(bytes) => connection
@@ -581,6 +582,9 @@ impl SessionServer {
                         Err(_) => connection.closing = true,
                     }
                 } else if connection.queue(&delivery.frame).is_err() {
+                    connection.closing = true;
+                }
+                if is_error {
                     connection.closing = true;
                 }
             }
