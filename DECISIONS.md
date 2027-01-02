@@ -83,6 +83,15 @@ uses explicit left or right affinity. See the Rust module APIs for signatures.
 - Restrict socket permissions to the owner (`0600`).
 - Remove the socket during normal shutdown.
 
+## P7 Session Process CLI and lifecycle
+- `clementine --serve [SOCKET_PATH]` starts a foreground authoritative session; `--new` is an alias. The default path is `/tmp/clementine.sock`.
+- The socket parent directory must exist. Binding fails when the path already exists; startup never removes an unknown path.
+- The initial document is empty. Loading and persistence are separate work.
+- SIGINT and SIGTERM request orderly shutdown. The listener and client streams close and the socket path is removed.
+- Client registration occurs only after HELLO. The connection receives a monotonically allocated, session-unique ID; no client message carries an authoritative ID.
+- The single-threaded server processes complete requests in event-loop order. Changed edits advance the document revision exactly once; no-op edits retain it and are not broadcast.
+- Requests follow the Phase 6 protocol contract: nonzero request IDs, exact payload lengths, zero reserved fields, stale edit rejection with the current revision, and server-assigned operation identity. `DECISIONS.md` did not contain the referenced label P0.2.e; the concrete stale-edit rule remains §11 and `docs/PROTOCOL.md`.
+
 ## 13. P5.1 Modal Keymap
 - The finalized minimal keymap and terminal/encoding edge cases are specified in `docs/KEYMAP.md`.
 - Keyboard input is normalized to library-agnostic events and translated to typed modal intents. The keymap does not depend on ncurses and does not mutate the document.

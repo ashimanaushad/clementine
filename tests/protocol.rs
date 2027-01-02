@@ -253,6 +253,34 @@ fn stream_accepts_every_split_and_coalesced_frames() {
 }
 
 #[test]
+fn client_decoder_rejects_zero_ids_trailing_data_and_reserved_bits() {
+    let valid = encode_client(&Frame {
+        request_id: 7,
+        message: ClientMessage::Hello,
+    })
+    .unwrap();
+    let mut zero_id = valid.clone();
+    zero_id[8..16].fill(0);
+    assert_eq!(decode_client(&zero_id), Err(CodecError::InvalidFormat));
+
+    let mut trailing = valid.clone();
+    trailing[16..20].copy_from_slice(&1u32.to_be_bytes());
+    trailing.push(0);
+    assert_eq!(decode_client(&trailing), Err(CodecError::InvalidFormat));
+
+    let mut edit = encode_client(&Frame {
+        request_id: 8,
+        message: ClientMessage::Edit {
+            base_revision: 0,
+            operation: operation(Kind::Insert, "x"),
+        },
+    })
+    .unwrap();
+    edit[29] = 1; // first reserved operation byte
+    assert_eq!(decode_client(&edit), Err(CodecError::InvalidFormat));
+}
+
+#[test]
 fn stream_server_and_eof() {
     let frame = Frame {
         request_id: 0,
