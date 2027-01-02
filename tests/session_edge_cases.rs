@@ -6,6 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clementine::engine::{Document, Kind};
@@ -99,11 +100,246 @@ fn join(server: &mut SessionServer, dir: &TestDir) -> UnixStream {
     let mut stream = connect(dir);
     stream.write_all(&hello()).unwrap();
     server.step().unwrap();
+    let client_id = match receive(&mut stream).message {
+        ServerMessage::Welcome { client_id, .. } => client_id,
+        message => panic!("expected WELCOME, got {message:?}"),
+    };
     assert!(matches!(
         receive(&mut stream).message,
-        ServerMessage::Welcome { .. }
+        ServerMessage::ClientRoster { client_ids } if client_ids.contains(&client_id)
     ));
+    server.step().unwrap();
     stream
+}
+
+fn read_frames_while_stepping(
+    server: &mut SessionServer,
+    stream: UnixStream,
+    count: usize,
+) -> (UnixStream, Vec<Frame<ServerMessage>>) {
+    let reader = thread::spawn(move || {
+        let mut stream = stream;
+        let frames = (0..count).map(|_| receive(&mut stream)).collect();
+        (stream, frames)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !reader.is_finished() && Instant::now() < deadline {
+        server.step().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(reader.is_finished(), "server did not finish sending frames");
+    reader.join().unwrap()
+}
+
+fn send_frame(stream: &mut UnixStream, request_id: u64, message: ClientMessage) {
+    stream
+        .write_all(
+            &encode_client(&Frame {
+                request_id,
+                message,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn blocked_registration_does_not_block_clients_and_keeps_presence_order() {
+    let dir = TestDir::new();
+    let document = Document::from_bytes(&vec![b'x'; 700_000]).unwrap();
+    let mut server = SessionServer::bind(dir.socket(), document).unwrap();
+
+    let first = connect(&dir);
+    let mut first = first;
+    send_frame(&mut first, 1, ClientMessage::Hello);
+    let (mut first, first_frames) = read_frames_while_stepping(&mut server, first, 2);
+    assert!(matches!(
+        first_frames[0].message,
+        ServerMessage::Welcome { client_id: 1, .. }
+    ));
+    assert_eq!(
+        first_frames[1].message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1]
+        }
+    );
+
+    let second = connect(&dir);
+    let mut second = second;
+    send_frame(&mut second, 1, ClientMessage::Hello);
+    let (mut second, second_frames) = read_frames_while_stepping(&mut server, second, 2);
+    assert!(matches!(
+        second_frames[0].message,
+        ServerMessage::Welcome { client_id: 2, .. }
+    ));
+    assert_eq!(
+        second_frames[1].message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1, 2]
+        }
+    );
+    server.step().unwrap();
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
+
+    // A large initial document makes WELCOME exceed the Unix socket send
+    // buffer. Keep this joiner unread while established clients exchange data.
+    let mut third = connect(&dir);
+    send_frame(&mut third, 1, ClientMessage::Hello);
+    let mut fourth = connect(&dir);
+    send_frame(&mut fourth, 1, ClientMessage::Hello);
+    server.step().unwrap();
+    no_response(&mut fourth);
+
+    send_frame(
+        &mut first,
+        2,
+        ClientMessage::Cursor {
+            revision: 0,
+            position: 12,
+        },
+    );
+    server.step().unwrap();
+    assert_eq!(
+        receive(&mut second).message,
+        ServerMessage::Cursor {
+            client_id: 1,
+            revision: 0,
+            position: 12,
+        }
+    );
+
+    // The leave is held until the staged roster has been sent. The second
+    // established client can still submit an edit while the joiner is blocked.
+    send_frame(&mut first, 3, ClientMessage::Leave);
+    server.step().unwrap();
+    send_frame(
+        &mut second,
+        2,
+        ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 0,
+                end: 0,
+                text: "z".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    ));
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 1,
+            ..
+        }
+    ));
+
+    let (mut third, third_frames) = read_frames_while_stepping(&mut server, third, 5);
+    assert!(
+        matches!(
+            third_frames[0].message,
+            ServerMessage::Welcome {
+                client_id: 3,
+                revision: 0,
+                ..
+            }
+        ),
+        "unexpected third welcome: {:?}",
+        third_frames[0]
+    );
+    assert_eq!(
+        third_frames[1].message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1, 2, 3]
+        }
+    );
+    assert_eq!(
+        third_frames[2].message,
+        ServerMessage::Cursor {
+            client_id: 1,
+            revision: 0,
+            position: 12
+        }
+    );
+    assert!(matches!(
+        third_frames[3].message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        third_frames[4].message,
+        ServerMessage::ClientLeft { client_id: 1 }
+    );
+    assert_eq!(
+        receive(&mut second).message,
+        ServerMessage::ClientJoined { client_id: 3 }
+    );
+    assert_eq!(
+        receive(&mut second).message,
+        ServerMessage::ClientLeft { client_id: 1 }
+    );
+
+    // The queued fourth HELLO is staged only after the first registration
+    // completes and deferred departures are applied. Then disconnect client 2
+    // while the fourth client is also not reading its large WELCOME.
+    drop(second);
+    server.step().unwrap();
+    send_frame(
+        &mut third,
+        2,
+        ClientMessage::Cursor {
+            revision: 1,
+            position: 0,
+        },
+    );
+    server.step().unwrap();
+
+    let (fourth, fourth_frames) = read_frames_while_stepping(&mut server, fourth, 4);
+    assert!(matches!(
+        fourth_frames[0].message,
+        ServerMessage::Welcome { client_id: 4, .. }
+    ));
+    assert_eq!(
+        fourth_frames[1].message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![2, 3, 4]
+        }
+    );
+    assert_eq!(
+        fourth_frames[2].message,
+        ServerMessage::Cursor {
+            client_id: 3,
+            revision: 1,
+            position: 0
+        }
+    );
+    assert_eq!(
+        fourth_frames[3].message,
+        ServerMessage::ClientLeft { client_id: 2 }
+    );
+    assert_eq!(
+        receive(&mut third).message,
+        ServerMessage::ClientJoined { client_id: 4 }
+    );
+    assert_eq!(
+        receive(&mut third).message,
+        ServerMessage::ClientLeft { client_id: 2 }
+    );
+    drop(fourth);
 }
 
 #[test]
@@ -169,6 +405,59 @@ fn invalid_envelopes_return_specific_errors_and_close() {
         assert_eq!(stream.read(&mut [0]).unwrap(), 0);
         drop(join(&mut server, &dir));
         server.step().unwrap();
+    }
+}
+
+#[test]
+fn version_one_clients_are_rejected_by_the_v2_server() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut legacy_hello = hello();
+    legacy_hello[4..6].copy_from_slice(&1u16.to_be_bytes());
+    let mut stream = connect(&dir);
+    stream.write_all(&legacy_hello).unwrap();
+    server.step().unwrap();
+
+    assert_eq!(
+        receive(&mut stream).message,
+        ServerMessage::Error {
+            code: ErrorCode::VersionMismatch,
+            supported_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn client_cannot_send_server_presence_messages() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    for message in [
+        ServerMessage::ClientRoster {
+            client_ids: vec![1],
+        },
+        ServerMessage::ClientJoined { client_id: 1 },
+    ] {
+        let bytes = clementine::protocol::encode_server(&Frame {
+            request_id: 0,
+            message,
+        })
+        .unwrap();
+        let mut stream = connect(&dir);
+        stream.write_all(&bytes).unwrap();
+        server.step().unwrap();
+        assert_eq!(
+            receive(&mut stream).message,
+            ServerMessage::Error {
+                code: ErrorCode::InvalidDirection,
+                supported_version: PROTOCOL_VERSION,
+            }
+        );
+        match stream.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected closed connection, got {result:?}"),
+        }
     }
 }
 
@@ -269,12 +558,19 @@ fn two_clients_serialize_requests_and_keep_server_owned_identity() {
             document: String::new()
         }
     );
+    assert_eq!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1]
+        }
+    );
     second
         .send(Frame {
             request_id: 1,
             message: ClientMessage::Hello,
         })
         .unwrap();
+    server.step().unwrap();
     server.step().unwrap();
     assert_eq!(
         second.read_next().unwrap().unwrap().message,
@@ -283,6 +579,20 @@ fn two_clients_serialize_requests_and_keep_server_owned_identity() {
             revision: 0,
             document: String::new()
         }
+    );
+    assert_eq!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1, 2]
+        }
+    );
+    assert!(matches!(
+        second.read_next(),
+        Err(SessionIoError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+    ));
+    assert_eq!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::ClientJoined { client_id: 2 }
     );
 
     let insert = |start, text: &str| Operation {
@@ -407,6 +717,10 @@ fn forged_client_id_in_edit_is_rejected_and_cannot_change_broadcast_identity() {
     let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
     let mut first = join(&mut server, &dir);
     let mut second = join(&mut server, &dir);
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
 
     // EDIT has no client ID field. Append an attempted identity and adjust the
     // declared payload length to make the forged request internally framed.

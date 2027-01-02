@@ -1,4 +1,4 @@
-# P6.1 IPC protocol v1
+# P7.2 IPC protocol v2
 
 This is the wire contract for local client/session communication. The codec,
 transport and single-session dispatcher implement this contract.
@@ -10,7 +10,7 @@ All offsets below are in bytes. The header is exactly 20 bytes.
 | Offset | Width | Field |
 |---:|---:|---|
 | 0 | 4 | Raw magic bytes `CLM1` |
-| 4 | 2 | `version:u16`, 1 |
+| 4 | 2 | `version:u16`, 2 |
 | 6 | 2 | `message_type:u16` |
 | 8 | 8 | `request_id:u64` |
 | 16 | 4 | `payload_length:u32` |
@@ -22,9 +22,12 @@ Wire fields are limited to `u8`, `u16`, `u32`, `u64`, and raw byte slices.
 Never serialize native layouts, Rust enum discriminants, `usize`, or `isize`.
 No unsafe code, transmute, or native repr(C) encoding is needed.
 
+Protocol v2 is not wire-compatible with v1. The server supports v2 only; a
+v1 client receives ERROR(VersionMismatch, supported_version=2) and is closed.
+
 | Constant | Value |
 |---|---:|
-| PROTOCOL_VERSION | 1 |
+| PROTOCOL_VERSION | 2 |
 | HEADER_BYTES | 20 |
 | PROTOCOL_MAX_PAYLOAD_BYTES | 1,048,576 |
 | EDIT_FIXED_BYTES | 32 |
@@ -32,6 +35,9 @@ No unsafe code, transmute, or native repr(C) encoding is needed.
 | PROTOCOL_MAX_EDIT_TEXT_BYTES | 1,048,528 |
 | WELCOME_FIXED_BYTES | 20 |
 | PROTOCOL_MAX_WELCOME_DOC_BYTES | 1,048,556 |
+| CLIENT_ROSTER_FIXED_BYTES | 4 |
+| CLIENT_ROSTER_ENTRY_BYTES | 8 |
+| PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS | 131,071 |
 | UPDATE_FIXED_BYTES | 48 |
 | SNAPSHOT_FIXED_BYTES | 12 |
 | PROTOCOL_MAX_SNAPSHOT_DOC_BYTES | 1,048,564 |
@@ -70,6 +76,8 @@ are exact. The operation layout is defined below.
 | 10 | CLIENT_LEFT | S → C | Joined | 0 | client_id:u64 |
 | 11 | RESYNC_REQUEST | C → S | Joined | Nonzero | Empty |
 | 12 | SNAPSHOT | S → C | Resync response | Echo | revision:u64, doc_len:u32, doc_bytes |
+| 13 | CLIENT_ROSTER | S → C | Join follow-up | 0 | client_count:u32, client_ids:u64[client_count] |
+| 14 | CLIENT_JOINED | S → C | Joined | 0 | client_id:u64 |
 
 Document and operation text lengths count raw UTF-8 bytes. Empty documents
 are valid. Fixed bodies have no trailing bytes. Variable bodies must contain
@@ -109,6 +117,22 @@ HELLO is valid once before WELCOME. All other client messages require a
 joined connection. LEAVE ends the connection. CLIENT_LEFT also covers other
 disconnects. ERROR is fatal.
 
+After a successful HELLO, the server sends WELCOME with the assigned ID and
+document, followed by CLIENT_ROSTER. The roster includes the joining client
+and all currently joined clients, in ascending ID order. A CLIENT_ROSTER must
+contain at least one nonzero, strictly increasing ID and exactly the number of
+IDs declared by client_count. The payload must fit PROTOCOL_MAX_PAYLOAD_BYTES;
+therefore a roster can contain at most 131,071 IDs. If adding a client would
+exceed this limit, reject the join with ERROR(LimitExceeded) without changing
+the roster or consuming an ID.
+
+CLIENT_JOINED carries exactly one nonzero client ID.
+After registration, send CLIENT_JOINED to every previously joined client and
+not to the joining client. CLIENT_JOINED and CLIENT_ROSTER are unsolicited
+messages with request_id=0. On LEAVE or disconnect, remove the client once and
+broadcast the existing CLIENT_LEFT message once to the remaining clients.
+Client IDs remain session-unique and are not reused.
+
 EDIT_OK echoes the request ID and accepts only changed=0 or changed=1.
 A no-op retains the revision and produces no UPDATE. For a changed edit,
 broadcast UPDATE to every joined client, including the origin, in revision
@@ -131,7 +155,7 @@ must order snapshot responses and subsequent updates consistently.
    independently. EOF between frames is a normal disconnect; EOF within a
    header or payload is an incomplete frame.
 2. Check magic, then version. Bad magic closes without a response. On version
-   mismatch send ERROR(VersionMismatch, supported_version=1) with the server's
+   mismatch send ERROR(VersionMismatch, supported_version=2) with the server's
    header version, then close.
 3. Check the payload limit before allocating a payload buffer. An excessive
    length, including u32::MAX, produces ERROR(FrameTooLarge) and closure.
@@ -181,7 +205,7 @@ Codes 100–106 map one-to-one to the corresponding engine::Error variants.
 There is no Alloc variant. Reserve 200–299 for future authorization codes and
 300–399 for chunked snapshot extensions. Neither range has active v1 codes.
 
-## P6.2 codec contract tests
+## Protocol v2 contract tests
 
 Automate with cargo test when the codec is implemented.
 
@@ -198,6 +222,11 @@ Automate with cargo test when the codec is implemented.
 - Test u64-to-usize conversion on the target width.
 - Test no-op acknowledgements, revision gaps, stale rejection and snapshots.
 - Test assigned client IDs, cursor revision handling and departure events.
+- Test v2 roster and join message golden vectors, exact lengths, ID ordering,
+  maximum roster size, and request ID rules.
+- Test that v1 clients receive a version mismatch from the v2-only server.
+- Test initial and late-join rosters, join notifications, leave/disconnect
+  notifications, and atomic rejection when a roster cannot fit.
 
 ## Session shutdown
 
