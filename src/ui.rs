@@ -1,8 +1,10 @@
 //! Linux/Unix ncurses adapter. All terminal resources are restored on drop.
 use crate::{
     cursor,
+    cursor_layout::{self, Viewport},
     engine::{self, Affinity, Document, Edit, Kind},
     keymap::{self, Action, Key, Mode},
+    remote_cursors::RemoteCursors,
 };
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,11 +30,16 @@ extern "C" {
     fn mvwaddnstr(win: *mut c_void, y: c_int, x: c_int, s: *const c_char, n: c_int) -> c_int;
     fn wmove(win: *mut c_void, y: c_int, x: c_int) -> c_int;
     fn wrefresh(win: *mut c_void) -> c_int;
+    fn wattron(win: *mut c_void, attrs: c_int) -> c_int;
+    fn wattroff(win: *mut c_void, attrs: c_int) -> c_int;
 }
 extern "C" {
     fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
 }
+
+// Linux ncurses A_REVERSE = NCURSES_BITS(1U, 10), with attribute shift 8.
+const A_REVERSE: c_int = 1 << 18;
 
 struct Terminal(*mut c_void);
 impl Terminal {
@@ -78,6 +85,18 @@ impl Terminal {
             Ok(())
         }
     }
+    fn put_highlighted(&self, y: usize, x: usize, glyph: &str) -> Result<(), &'static str> {
+        if unsafe { wattron(self.0, A_REVERSE) } == -1 {
+            return Err("failed to enable cursor highlight");
+        }
+        let result = self.put(y, x, glyph, glyph.len());
+        let off = unsafe { wattroff(self.0, A_REVERSE) };
+        result?;
+        if off == -1 {
+            return Err("failed to restore terminal attributes");
+        }
+        Ok(())
+    }
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -108,6 +127,8 @@ pub fn run() -> Result<bool, &'static str> {
     let mut mode = Mode::Normal;
     let mut command = String::new();
     let mut status = String::from("Welcome to Clementine!");
+    // Standalone mode has no connected peers.
+    let remote_cursors = RemoteCursors::default();
     let mut cursor_pos = 0;
     let mut top = 0;
     let mut request_id = 1u64;
@@ -129,7 +150,7 @@ pub fn run() -> Result<bool, &'static str> {
                 width.saturating_sub(1),
             )?;
         } else {
-            let (line, col) = crate::text_position::from_offset(text.as_bytes(), cursor_pos, false)
+            let (line, _) = crate::text_position::from_offset(text.as_bytes(), cursor_pos, false)
                 .map_err(|_| "invalid cursor")?;
             let rows = height - 4;
             if line < top {
@@ -145,31 +166,34 @@ pub fn run() -> Result<bool, &'static str> {
                 Mode::Command => "-- COMMAND MODE --",
             };
             term.put(1, 0, title, width - 1)?;
-            for (i, row) in text.split('\n').skip(top).take(rows).enumerate() {
-                // Current keyboard input is ASCII. Keep UTF-8 boundaries when clipping.
+            let mut lines = text.split('\n').skip(top).peekable();
+            for i in 0..rows {
+                let Some(raw) = lines.next() else { break };
+                let row = cursor_layout::display_row(raw, lines.peek().is_some());
                 let mut end = row.len().min(width - 1);
                 while !row.is_char_boundary(end) {
                     end -= 1;
                 }
                 term.put(i + 3, 0, &row[..end], width - 1)?;
             }
+            let viewport = Viewport { top, height, width };
+            for overlay in cursor_layout::remote_overlays(&text, &remote_cursors, viewport) {
+                term.put_highlighted(overlay.screen_row, overlay.column, overlay.glyph)?;
+            }
             if mode == Mode::Command {
                 term.put(height - 1, 0, ":", 1)?;
                 term.put(height - 1, 1, &command, width - 2)?;
-                unsafe {
-                    wmove(
-                        term.0,
-                        (height - 1) as c_int,
-                        (command.len() + 1).min(width - 1) as c_int,
-                    );
-                }
             } else {
                 let message = format!("Length: {} | MOCK - NOT SAVED | {}", text.len(), status);
                 term.put(height - 1, 0, &message, width - 1)?;
-                if col < width - 1 {
-                    unsafe {
-                        wmove(term.0, (3 + line - top) as c_int, col as c_int);
-                    }
+            }
+            // Drawing overlays changes ncurses' position. Restore the local
+            // hardware cursor after all document and status drawing.
+            if let Some((y, x)) =
+                cursor_layout::local_cursor_position(&text, cursor_pos, viewport, mode, &command)
+            {
+                unsafe {
+                    wmove(term.0, y as c_int, x as c_int);
                 }
             }
         }

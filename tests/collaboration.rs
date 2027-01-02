@@ -60,10 +60,14 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
+        Self::start_with(INITIAL)
+    }
+
+    fn start_with(initial: &str) -> Self {
         let dir = TestDir::new();
         let mut server = SessionServer::bind(
             dir.socket(),
-            Document::from_bytes(INITIAL.as_bytes()).unwrap(),
+            Document::from_bytes(initial.as_bytes()).unwrap(),
         )
         .unwrap();
         let (commands, receiver) = mpsc::channel();
@@ -619,4 +623,152 @@ fn replica_detects_gaps_duplicates_and_recovers_atomically() {
         UpdateResult::Resync
     );
     assert_eq!(invalid.state(), ("é".into(), 0));
+}
+
+#[test]
+fn two_clients_move_independently() {
+    use clementine::remote_cursors::RemoteCursors;
+
+    struct Peer {
+        client: Client,
+        local: usize,
+        remote: RemoteCursors,
+    }
+    impl Peer {
+        fn move_to(&mut self, pos: usize, request: u64) {
+            assert!(self
+                .client
+                .replica
+                .document
+                .serialize()
+                .is_char_boundary(pos));
+            self.local = pos;
+            self.client
+                .wire
+                .send_cursor(request, self.client.replica.revision, pos as u64)
+                .unwrap();
+        }
+        fn receive_cursor(&mut self, id: u64, revision: u64, pos: usize) {
+            let frame = receive(&mut self.client.wire);
+            assert_eq!(frame.request_id, 0);
+            assert_eq!(
+                frame.message,
+                ServerMessage::Cursor {
+                    client_id: id,
+                    revision,
+                    position: pos as u64,
+                }
+            );
+            let replica = &self.client.replica;
+            self.remote.on_cursor_at_revision(
+                replica.id,
+                &replica.document.serialize(),
+                replica.revision,
+                id,
+                revision,
+                pos as u64,
+            );
+        }
+        fn remote_position(&self, id: u64) -> Option<usize> {
+            self.remote
+                .iter()
+                .find(|(&peer, _)| peer == id)
+                .map(|(_, state)| state.position)
+        }
+        fn map(&mut self, origin: u64, operation: &Operation) {
+            let replica = &self.client.replica;
+            let edit = Edit {
+                kind: operation.kind,
+                start: operation.start as usize,
+                end: operation.end as usize,
+                payload: operation.text.as_bytes(),
+                client_id: origin,
+                request_id: 0,
+                base_revision: replica.document.revision(),
+            };
+            self.remote
+                .on_update(
+                    replica.id,
+                    replica.document.len(),
+                    origin,
+                    &edit,
+                    &mut self.local,
+                )
+                .unwrap();
+        }
+    }
+
+    let initial = "aé\nmiddle\n猫z\n";
+    let mut server = Server::start_with(initial);
+    let mut a = Peer {
+        client: Client::join(&server, 1, 0, initial),
+        local: 0,
+        remote: RemoteCursors::default(),
+    };
+    let mut b = Peer {
+        client: Client::join(&server, 2, 0, initial),
+        local: 0,
+        remote: RemoteCursors::default(),
+    };
+
+    a.move_to(1, 201);
+    b.move_to(14, 202);
+    b.receive_cursor(1, 0, 1);
+    a.receive_cursor(2, 0, 14);
+    assert_eq!((a.local, b.local), (1, 14));
+    for (request, pos) in [(203, 3), (204, 0), (205, 1)] {
+        a.move_to(pos, request);
+        b.receive_cursor(1, 0, pos);
+        assert_eq!(b.local, 14);
+        assert_eq!(b.remote_position(1), Some(pos));
+    }
+    assert_eq!(a.remote_position(2), Some(14));
+
+    let insert = op(Kind::Insert, 0, 0, "界");
+    a.map(1, &insert);
+    b.map(1, &insert);
+    edit(&mut a.client, Some(&mut b.client), 301, insert, true);
+    assert_state(&server, &[&a.client, &b.client], "界aé\nmiddle\n猫z\n", 1);
+    assert_eq!(
+        (a.local, b.local, a.remote_position(2), b.remote_position(1)),
+        (4, 17, Some(17), Some(4))
+    );
+
+    let delete = op(Kind::Delete, 0, 3, "");
+    a.map(1, &delete);
+    b.map(1, &delete);
+    edit(&mut a.client, Some(&mut b.client), 302, delete, true);
+    assert_state(&server, &[&a.client, &b.client], initial, 2);
+    assert_eq!(
+        (a.local, b.local, a.remote_position(2), b.remote_position(1)),
+        (1, 14, Some(14), Some(1))
+    );
+
+    let covering = op(Kind::Delete, 0, 3, "");
+    a.map(2, &covering);
+    b.map(2, &covering);
+    edit(&mut b.client, Some(&mut a.client), 303, covering, true);
+    let final_text = "\nmiddle\n猫z\n";
+    assert_state(&server, &[&a.client, &b.client], final_text, 3);
+    assert_eq!(
+        (a.local, b.local, a.remote_position(2), b.remote_position(1)),
+        (0, 11, Some(11), Some(0))
+    );
+    assert!(final_text.is_char_boundary(a.local));
+
+    b.client.wire.send_cursor(401, 2, 0).unwrap();
+    b.client.wire.send_cursor(402, 3, 9).unwrap(); // inside 猫
+    b.client.wire.send_cursor(403, 3, 999).unwrap();
+    // A snapshot reply orders all prior messages on A's connection.
+    b.client.barrier(404, 3, final_text);
+    a.client.barrier(405, 3, final_text);
+    assert_eq!(a.remote_position(2), Some(11));
+    assert_eq!((a.local, b.local), (0, 11));
+
+    b.client.wire.send_leave(406).unwrap();
+    let left = receive(&mut a.client.wire);
+    assert_eq!(left.message, ServerMessage::ClientLeft { client_id: 2 });
+    a.remote.on_client_left(2);
+    assert_eq!(a.remote_position(2), None);
+    server.stop();
 }

@@ -11,3 +11,6 @@ pub mod transport;
 pub mod socket;
 
 pub mod session;
+
+pub mod cursor_layout;
+pub mod remote_cursors;
