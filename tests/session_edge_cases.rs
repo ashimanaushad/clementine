@@ -4,8 +4,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clementine::engine::{Document, Kind};
 use clementine::protocol::{
@@ -144,11 +145,14 @@ fn invalid_envelopes_return_specific_errors_and_close() {
     version[4..6].copy_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
     let mut unknown = hello();
     unknown[6..8].copy_from_slice(&u16::MAX.to_be_bytes());
+    let mut wrong_direction = hello();
+    wrong_direction[6..8].copy_from_slice(&2u16.to_be_bytes());
 
     for (bytes, expected) in [
         (oversized, ErrorCode::FrameTooLarge),
         (version, ErrorCode::VersionMismatch),
         (unknown, ErrorCode::UnknownType),
+        (wrong_direction, ErrorCode::InvalidDirection),
     ] {
         let mut stream = connect(&dir);
         stream.write_all(&bytes).unwrap();
@@ -232,6 +236,319 @@ fn disconnect_does_not_stop_other_clients() {
         ServerMessage::Update { .. }
     ));
     assert_eq!(server.document().serialize(), "é\n");
+}
+
+#[test]
+fn two_clients_serialize_requests_and_keep_server_owned_identity() {
+    use clementine::protocol::Frame;
+
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut first = SessionClient::connect(dir.socket()).unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut second = SessionClient::connect(dir.socket()).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    // Drive the nonblocking server between protocol requests.
+    first
+        .send(Frame {
+            request_id: 1,
+            message: ClientMessage::Hello,
+        })
+        .unwrap();
+    server.step().unwrap();
+    assert_eq!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::Welcome {
+            client_id: 1,
+            revision: 0,
+            document: String::new()
+        }
+    );
+    second
+        .send(Frame {
+            request_id: 1,
+            message: ClientMessage::Hello,
+        })
+        .unwrap();
+    server.step().unwrap();
+    assert_eq!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::Welcome {
+            client_id: 2,
+            revision: 0,
+            document: String::new()
+        }
+    );
+
+    let insert = |start, text: &str| Operation {
+        kind: Kind::Insert,
+        start,
+        end: start,
+        text: text.to_owned(),
+    };
+    // Request A then B; the event loop assigns revisions in arrival order.
+    first.send_edit(2, 0, insert(0, "A")).unwrap();
+    server.step().unwrap();
+    assert!(matches!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    ));
+    assert!(matches!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            base_revision: 0,
+            new_revision: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            new_revision: 1,
+            ..
+        }
+    ));
+
+    second.send_edit(2, 1, insert(1, "B")).unwrap();
+    server.step().unwrap();
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::EditOk {
+            revision: 2,
+            changed: true
+        }
+    ));
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            base_revision: 1,
+            new_revision: 2,
+            ..
+        }
+    ));
+    server.step().unwrap();
+    assert!(matches!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 2,
+            ..
+        }
+    ));
+    assert_eq!(server.document().revision(), 2);
+    assert_eq!(server.document().serialize(), "AB");
+
+    // There is no client ID field on EDIT. Even when client 1 sends the
+    // numeric value assigned to client 2 in other request fields, UPDATE
+    // identity still comes from client 1's accepted connection.
+    first.send_edit(3, 2, insert(2, "client_id=2")).unwrap();
+    server.step().unwrap();
+    assert!(matches!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::EditOk { revision: 3, .. }
+    ));
+    assert!(matches!(
+        first.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            new_revision: 3,
+            ..
+        }
+    ));
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            new_revision: 3,
+            ..
+        }
+    ));
+
+    drop(first);
+    server.step().unwrap();
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::ClientLeft { client_id: 1 }
+    ));
+    second.send_edit(3, 3, insert(13, "!")).unwrap();
+    server.step().unwrap();
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::EditOk {
+            revision: 4,
+            changed: true
+        }
+    ));
+    assert!(matches!(
+        second.read_next().unwrap().unwrap().message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 4,
+            ..
+        }
+    ));
+    assert_eq!(server.document().serialize(), "ABclient_id=2!");
+}
+
+#[test]
+fn forged_client_id_in_edit_is_rejected_and_cannot_change_broadcast_identity() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut first = join(&mut server, &dir);
+    let mut second = join(&mut server, &dir);
+
+    // EDIT has no client ID field. Append an attempted identity and adjust the
+    // declared payload length to make the forged request internally framed.
+    let mut forged = encode_client(&Frame {
+        request_id: 3,
+        message: ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 0,
+                end: 0,
+                text: "forged".into(),
+            },
+        },
+    })
+    .unwrap();
+    let payload_length = u32::from_be_bytes(forged[16..20].try_into().unwrap());
+    forged.extend_from_slice(&2u64.to_be_bytes());
+    forged[16..20].copy_from_slice(&(payload_length + 8).to_be_bytes());
+    first.write_all(&forged).unwrap();
+    server.step().unwrap();
+
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::Error {
+            code: ErrorCode::MalformedFrame,
+            ..
+        }
+    ));
+    assert_eq!(first.read(&mut [0]).unwrap(), 0);
+    assert_eq!(server.document().revision(), 0);
+    assert_eq!(server.document().serialize(), "");
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::ClientLeft { client_id: 1 }
+    ));
+
+    // The other connection remains client 2 and its accepted update is
+    // broadcast with the ID assigned to that connection.
+    second.write_all(&edit(0)).unwrap();
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    ));
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 1,
+            ..
+        }
+    ));
+    assert_eq!(server.document().serialize(), "é\n");
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn cli_sigint_and_sigterm_remove_the_session_socket() {
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn kill(pid: c_int, signal: c_int) -> c_int;
+    }
+
+    for signal_number in [2, 15] {
+        let dir = TestDir::new();
+        let socket = dir.0.join(format!("signal-{signal_number}.sock"));
+        let child = Command::new(env!("CARGO_BIN_EXE_clementine"))
+            .arg("--serve")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = ChildGuard(child);
+
+        let startup_deadline = Instant::now() + Duration::from_secs(3);
+        while !socket.exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "CLI exited before creating a socket for signal {signal_number}"
+            );
+            assert!(
+                Instant::now() < startup_deadline,
+                "CLI did not create a socket for signal {signal_number}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let pid = c_int::try_from(child.0.id()).unwrap();
+        // SAFETY: `pid` identifies the child process started above, and the
+        // signal number is one of the POSIX signals under test.
+        assert_eq!(unsafe { kill(pid, signal_number) }, 0);
+
+        let shutdown_deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < shutdown_deadline,
+                "CLI did not shut down after signal {signal_number}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            status.success(),
+            "CLI failed after signal {signal_number}: {status}"
+        );
+        assert!(
+            !socket.exists(),
+            "CLI left the socket behind after signal {signal_number}"
+        );
+    }
+}
+
+#[test]
+fn socket_is_private_to_session_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new();
+    let server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    assert_eq!(
+        fs::metadata(dir.socket()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(server);
+    assert!(!dir.socket().exists());
 }
 
 #[test]

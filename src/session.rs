@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::engine::{Document, Edit, Error as EditError};
 use crate::protocol::{
-    ClientMessage, ErrorCode, Frame, ServerMessage, PROTOCOL_MAX_EDIT_TEXT_BYTES,
+    ClientMessage, Direction, ErrorCode, Frame, ServerMessage, PROTOCOL_MAX_EDIT_TEXT_BYTES,
     PROTOCOL_MAX_SNAPSHOT_DOC_BYTES, PROTOCOL_MAX_WELCOME_DOC_BYTES,
 };
 
@@ -78,7 +78,7 @@ impl Session {
     }
 
     pub fn leave(&mut self, id: u64) -> Option<Delivery> {
-        self.clients.remove(&id).then(|| Delivery {
+        self.clients.remove(&id).then_some(Delivery {
             audience: Audience::Joined,
             frame: Frame {
                 request_id: 0,
@@ -262,24 +262,24 @@ impl From<SessionError> for SessionIoError {
 
 #[derive(Debug)]
 struct FrameReader {
+    direction: Direction,
     header: [u8; HEADER_BYTES],
     header_offset: usize,
     frame: Option<Vec<u8>>,
     body_offset: usize,
 }
 
-impl Default for FrameReader {
-    fn default() -> Self {
+impl FrameReader {
+    fn new(direction: Direction) -> Self {
         Self {
+            direction,
             header: [0; HEADER_BYTES],
             header_offset: 0,
             frame: None,
             body_offset: 0,
         }
     }
-}
 
-impl FrameReader {
     /// Read one frame, retaining partial transfers on nonblocking streams.
     fn read(&mut self, stream: &mut UnixStream) -> Result<Option<Vec<u8>>, SessionIoError> {
         if self.frame.is_none() {
@@ -304,6 +304,13 @@ impl FrameReader {
             let tag = u16::from_be_bytes(self.header[6..8].try_into().unwrap());
             if !(1..=12).contains(&tag) {
                 return Err(SessionIoError::Protocol(ErrorCode::UnknownType));
+            }
+            let valid_direction = match self.direction {
+                Direction::ClientToServer => matches!(tag, 1 | 3 | 7 | 8 | 11),
+                Direction::ServerToClient => matches!(tag, 2 | 4 | 5 | 6 | 7 | 9 | 10 | 12),
+            };
+            if !valid_direction {
+                return Err(SessionIoError::Protocol(ErrorCode::InvalidDirection));
             }
             let mut frame = Vec::with_capacity(HEADER_BYTES + length);
             frame.extend_from_slice(&self.header);
@@ -391,6 +398,15 @@ impl SessionServer {
     pub fn bind(path: impl AsRef<Path>, document: Document) -> Result<Self, SessionIoError> {
         let path = path.as_ref().to_path_buf();
         let listener = UnixListener::bind(&path)?;
+        // Session sockets are local capabilities; keep access private to the
+        // user who created the session.
+        if let Err(error) =
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        {
+            drop(listener);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
         if let Err(error) = listener.set_nonblocking(true) {
             drop(listener);
             let _ = std::fs::remove_file(&path);
@@ -456,7 +472,7 @@ impl SessionServer {
                     stream.set_nonblocking(true)?;
                     self.connections.push(Connection {
                         stream,
-                        reader: FrameReader::default(),
+                        reader: FrameReader::new(Direction::ClientToServer),
                         outgoing: VecDeque::new(),
                         client_id: None,
                         closing: false,
@@ -615,7 +631,7 @@ impl SessionClient {
     pub fn connect(path: impl AsRef<Path>) -> Result<Self, SessionIoError> {
         Ok(Self {
             stream: UnixStream::connect(path)?,
-            reader: FrameReader::default(),
+            reader: FrameReader::new(Direction::ServerToClient),
         })
     }
 
@@ -721,7 +737,7 @@ mod lifecycle_tests {
         stream.set_nonblocking(true).unwrap();
         let mut connection = Connection {
             stream,
-            reader: FrameReader::default(),
+            reader: FrameReader::new(Direction::ClientToServer),
             outgoing: (0..17)
                 .map(|_| OutFrame {
                     bytes: vec![1],

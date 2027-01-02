@@ -1,8 +1,7 @@
 # P6.1 IPC protocol v1
 
-This is the wire contract for local client/session communication. P6.1
-specifies messages and codec tests only. Transport and session implementation
-belong to later phases.
+This is the wire contract for local client/session communication. The codec,
+transport and single-session dispatcher implement this contract.
 
 ## Envelope
 
@@ -142,6 +141,12 @@ must order snapshot responses and subsequent updates consistently.
    offsets with checked conversions. Use checked arithmetic and bounded slice
    access; return typed errors for incomplete fields.
 6. Dispatch only complete valid messages.
+
+Client request IDs are nonzero. Payload decoders consume the exact declared
+body; trailing bytes and nonzero reserved operation bytes are malformed.
+Client-to-server tags are HELLO, EDIT, CURSOR, LEAVE and RESYNC_REQUEST.
+Receiving a known server-only tag from a client returns
+ERROR(InvalidDirection) and closes the connection.
 
 Malformed frames, unknown types, invalid direction or state are fatal.
 Send ERROR when a response can be framed, then close. Engine rejections use

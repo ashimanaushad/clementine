@@ -366,13 +366,23 @@ impl<'a> Reader<'a> {
             3 => Kind::Replace,
             _ => return Err(CodecError::UnknownValue),
         };
-        self.take(3)?;
+        if self.take(3)? != [0, 0, 0] {
+            return Err(CodecError::InvalidFormat);
+        }
         Ok(Operation {
             kind,
             start: self.u64()?,
             end: self.u64()?,
             text: self.text()?,
         })
+    }
+
+    fn finish(self) -> Result<(), CodecError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(CodecError::InvalidFormat)
+        }
     }
 }
 
@@ -385,11 +395,17 @@ fn open(bytes: &[u8]) -> Result<(u16, u64, Reader<'_>), CodecError> {
     let request_id = r.u64()?;
     let len = usize::try_from(r.u32()?).map_err(|_| CodecError::LengthConversion)?;
     let body = r.take(len)?;
+    if !r.0.is_empty() {
+        return Err(CodecError::InvalidFormat);
+    }
     Ok((tag, request_id, Reader(body)))
 }
 
 pub fn decode_client(bytes: &[u8]) -> Result<Frame<ClientMessage>, CodecError> {
     let (tag, request_id, mut r) = open(bytes)?;
+    if request_id == 0 {
+        return Err(CodecError::InvalidFormat);
+    }
     let message = match tag {
         1 => ClientMessage::Hello,
         3 => ClientMessage::Edit {
@@ -404,6 +420,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<Frame<ClientMessage>, CodecError> {
         11 => ClientMessage::ResyncRequest,
         _ => return Err(CodecError::UnknownValue),
     };
+    r.finish()?;
     Ok(Frame {
         request_id,
         message,
@@ -454,6 +471,7 @@ pub fn decode_server(bytes: &[u8]) -> Result<Frame<ServerMessage>, CodecError> {
         },
         _ => return Err(CodecError::UnknownValue),
     };
+    r.finish()?;
     Ok(Frame {
         request_id,
         message,
