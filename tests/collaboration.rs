@@ -162,10 +162,16 @@ impl Replica {
         (self.document.serialize(), self.revision)
     }
 
+    fn try_begin_edit(&mut self, request: u64, base: u64) -> bool {
+        if request == 0 || self.needs_resync || self.pending_edits.contains_key(&request) {
+            return false;
+        }
+        self.pending_edits.insert(request, base);
+        true
+    }
+
     fn begin_edit(&mut self, request: u64, base: u64) {
-        assert_ne!(request, 0);
-        assert!(!self.needs_resync);
-        assert!(self.pending_edits.insert(request, base).is_none());
+        assert!(self.try_begin_edit(request, base));
     }
 
     fn on_edit_ok(&mut self, request: u64, revision: u64, changed: bool) {
@@ -189,10 +195,14 @@ impl Replica {
     }
 
     fn apply_update(&mut self, origin: u64, base: u64, next: u64, op: &Operation) -> UpdateResult {
+        if base.checked_add(1) != Some(next) {
+            self.needs_resync = true;
+            return UpdateResult::Resync;
+        }
         if next <= self.revision {
             return UpdateResult::Duplicate;
         }
-        if self.needs_resync || base != self.revision || base.checked_add(1) != Some(next) {
+        if self.needs_resync || base != self.revision {
             self.needs_resync = true;
             return UpdateResult::Resync;
         }
@@ -614,8 +624,9 @@ fn replica_detects_gaps_duplicates_and_recovers_atomically() {
     let mut max = Replica::new(1, u64::MAX - 1, "");
     assert_eq!(
         max.apply_update(2, u64::MAX, 0, &insert),
-        UpdateResult::Duplicate
+        UpdateResult::Resync
     );
+    assert!(max.needs_resync);
     assert_eq!(u64::MAX.checked_add(1), None);
     let mut invalid = Replica::new(1, 0, "é");
     assert_eq!(
@@ -771,4 +782,644 @@ fn two_clients_move_independently() {
     a.remote.on_client_left(2);
     assert_eq!(a.remote_position(2), None);
     server.stop();
+}
+
+// P8.3 helpers keep unsolicited messages separate from correlated replies.
+#[derive(Default)]
+struct StreamLog {
+    updates: Vec<(u64, u64, u64, Operation)>,
+    cursors: Vec<(u64, u64, u64)>,
+    replies: Vec<Frame<ServerMessage>>,
+}
+
+fn consume(client: &mut Client, log: &mut StreamLog) {
+    let frame = receive(&mut client.wire);
+    match &frame.message {
+        ServerMessage::Update {
+            origin_client_id,
+            base_revision,
+            new_revision,
+            operation,
+        } => {
+            assert_eq!(frame.request_id, 0);
+            client.replica.receive_update(&frame);
+            log.updates.push((
+                *origin_client_id,
+                *base_revision,
+                *new_revision,
+                operation.clone(),
+            ));
+        }
+        ServerMessage::Cursor {
+            client_id,
+            revision,
+            position,
+        } => {
+            assert_eq!(frame.request_id, 0);
+            log.cursors.push((*client_id, *revision, *position));
+        }
+        ServerMessage::EditOk { revision, changed } => {
+            client
+                .replica
+                .on_edit_ok(frame.request_id, *revision, *changed);
+            log.replies.push(frame);
+        }
+        ServerMessage::EditRejected { code, .. } => {
+            client.replica.on_edit_rejected(frame.request_id, *code);
+            log.replies.push(frame);
+        }
+        ServerMessage::Snapshot { .. } => log.replies.push(frame),
+        other => panic!("unexpected frame: {other:?}"),
+    }
+}
+
+fn queue_edit(client: &mut Client, request: u64, base: u64, operation: Operation) {
+    client.replica.begin_edit(request, base);
+    client.wire.send_edit(request, base, operation).unwrap();
+}
+
+fn collect_replies(client: &mut Client, log: &mut StreamLog, count: usize) {
+    while log.replies.len() < count {
+        consume(client, log);
+    }
+}
+
+fn take_reply(log: &mut StreamLog, request: u64) -> ServerMessage {
+    let index = log
+        .replies
+        .iter()
+        .position(|f| f.request_id == request)
+        .expect("missing reply");
+    log.replies.remove(index).message
+}
+
+// A snapshot response orders all prior broadcasts on this connection. Call
+// after all edit replies have been collected from both clients.
+fn finish_stream(
+    client: &mut Client,
+    log: &mut StreamLog,
+    barrier: u64,
+    text: &str,
+    revision: u64,
+) {
+    client.wire.send_resync(barrier).unwrap();
+    collect_replies(client, log, 1);
+    assert_eq!(
+        take_reply(log, barrier),
+        ServerMessage::Snapshot {
+            revision,
+            document: text.into(),
+        }
+    );
+    if client.replica.needs_resync {
+        client.replica.begin_resync(barrier);
+        assert!(client.replica.install_snapshot(barrier, revision, text));
+    } else {
+        assert_eq!(client.replica.state(), (text.into(), revision));
+    }
+}
+
+fn check_updates(log: &StreamLog, expected: &[(u64, u64, u64, Operation)]) {
+    assert_eq!(log.updates, expected);
+}
+
+fn race_result(log: &mut StreamLog, request: u64, revision: u64) -> bool {
+    match take_reply(log, request) {
+        ServerMessage::EditOk {
+            revision: r,
+            changed: true,
+        } => {
+            assert_eq!(r, revision);
+            true
+        }
+        ServerMessage::EditRejected {
+            code: ErrorCode::StaleRevision,
+            current_revision,
+        } => {
+            assert_eq!(current_revision, revision);
+            false
+        }
+        other => panic!("unexpected race reply: {other:?}"),
+    }
+}
+
+#[test]
+fn interleaved_same_base_race_and_cross_client_ids() {
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    let mut b = Client::join(&server, 2, 0, "");
+    let (mut al, mut bl) = (StreamLog::default(), StreamLog::default());
+    let ao = op(Kind::Insert, 0, 0, "a");
+    let bo = op(Kind::Insert, 0, 0, "b");
+    queue_edit(&mut a, 42, 0, ao.clone());
+    queue_edit(&mut b, 42, 0, bo.clone());
+    collect_replies(&mut a, &mut al, 1);
+    collect_replies(&mut b, &mut bl, 1);
+    let aw = race_result(&mut al, 42, 1);
+    let bw = race_result(&mut bl, 42, 1);
+    assert_ne!(aw, bw);
+    let (winner, text, operation) = if aw { (1, "a", ao) } else { (2, "b", bo) };
+    finish_stream(&mut a, &mut al, 901, text, 1);
+    finish_stream(&mut b, &mut bl, 901, text, 1);
+    let expected = [(winner, 0, 1, operation)];
+    check_updates(&al, &expected);
+    check_updates(&bl, &expected);
+    assert_state(&server, &[&a, &b], text, 1);
+}
+
+#[test]
+fn interleaved_rounds_keep_every_accepted_edit() {
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    let mut b = Client::join(&server, 2, 0, "");
+    let (mut al, mut bl) = (StreamLog::default(), StreamLog::default());
+    let mut text = String::new();
+    let mut expected = Vec::new();
+    for base in 0..6 {
+        let request = 100 + base * 3;
+        let ao = op(Kind::Insert, 0, 0, "a");
+        let bo = op(Kind::Insert, 0, 0, "b");
+        if base % 2 == 0 {
+            queue_edit(&mut a, request, base, ao.clone());
+            queue_edit(&mut b, request, base, bo.clone());
+        } else {
+            queue_edit(&mut b, request, base, bo.clone());
+            queue_edit(&mut a, request, base, ao.clone());
+        }
+        // Queue a second edit and one-way cursor and snapshot requests on
+        // both connections before reading any replies.
+        queue_edit(&mut a, request + 1, base, op(Kind::Insert, 0, 0, "A"));
+        queue_edit(&mut b, request + 1, base, op(Kind::Insert, 0, 0, "B"));
+        a.wire.send_cursor(request + 2, u64::MAX, 0).unwrap();
+        b.wire.send_cursor(request + 2, u64::MAX, 0).unwrap();
+        a.wire.send_resync(request + 1000).unwrap();
+        b.wire.send_resync(request + 1000).unwrap();
+        collect_replies(&mut a, &mut al, 3);
+        collect_replies(&mut b, &mut bl, 3);
+        let aw = race_result(&mut al, request, base + 1);
+        let bw = race_result(&mut bl, request, base + 1);
+        assert_ne!(aw, bw);
+        assert!(!race_result(&mut al, request + 1, base + 1));
+        assert!(!race_result(&mut bl, request + 1, base + 1));
+        let (id, letter, operation) = if aw { (1, "a", ao) } else { (2, "b", bo) };
+        text.insert_str(0, letter);
+        expected.push((id, base, base + 1, operation));
+        for log in [&mut al, &mut bl] {
+            assert_eq!(
+                take_reply(log, request + 1000),
+                ServerMessage::Snapshot {
+                    revision: base + 1,
+                    document: text.clone(),
+                }
+            );
+            assert!(log.cursors.is_empty());
+        }
+        finish_stream(&mut a, &mut al, 900 + base, &text, base + 1);
+        finish_stream(&mut b, &mut bl, 900 + base, &text, base + 1);
+        check_updates(&al, &expected);
+        check_updates(&bl, &expected);
+        assert_state(&server, &[&a, &b], &text, base + 1);
+    }
+}
+
+#[test]
+fn same_client_pipelines_edits_at_one_base() {
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    let mut b = Client::join(&server, 2, 0, "");
+    let (mut al, mut bl) = (StreamLog::default(), StreamLog::default());
+    let first = op(Kind::Insert, 0, 0, "x");
+    queue_edit(&mut a, 10, 0, first.clone());
+    queue_edit(&mut a, 11, 0, op(Kind::Insert, 0, 0, "y"));
+    collect_replies(&mut a, &mut al, 2);
+    assert!(race_result(&mut al, 10, 1));
+    assert!(!race_result(&mut al, 11, 1));
+    finish_stream(&mut a, &mut al, 901, "x", 1);
+    finish_stream(&mut b, &mut bl, 901, "x", 1);
+    let expected = [(1, 0, 1, first)];
+    check_updates(&al, &expected);
+    check_updates(&bl, &expected);
+    assert_state(&server, &[&a, &b], "x", 1);
+}
+
+#[test]
+fn mixed_edit_cursor_and_resync_requests() {
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    let mut b = Client::join(&server, 2, 0, "");
+    let (mut al, mut bl) = (StreamLog::default(), StreamLog::default());
+    let operation = op(Kind::Insert, 0, 0, "é");
+    queue_edit(&mut a, 10, 0, operation.clone());
+    a.wire.send_cursor(11, 1, 2).unwrap();
+    a.wire.send_cursor(12, 0, 0).unwrap(); // stale after A's edit
+    a.wire.send_resync(13).unwrap();
+    b.wire.send_cursor(14, u64::MAX, 0).unwrap();
+    b.wire.send_resync(15).unwrap();
+    collect_replies(&mut a, &mut al, 2);
+    collect_replies(&mut b, &mut bl, 1);
+    assert!(race_result(&mut al, 10, 1));
+    assert_eq!(
+        take_reply(&mut al, 13),
+        ServerMessage::Snapshot {
+            revision: 1,
+            document: "é".into(),
+        }
+    );
+    assert!(matches!(
+        take_reply(&mut bl, 15),
+        ServerMessage::Snapshot {
+            revision: 0 | 1,
+            ..
+        }
+    ));
+    finish_stream(&mut a, &mut al, 901, "é", 1);
+    finish_stream(&mut b, &mut bl, 901, "é", 1);
+    assert!(al.cursors.is_empty());
+    assert_eq!(bl.cursors, [(1, 1, 2)]);
+    let expected = [(1, 0, 1, operation)];
+    check_updates(&al, &expected);
+    check_updates(&bl, &expected);
+    assert_state(&server, &[&a, &b], "é", 1);
+    b.wire.send_leave(16).unwrap();
+    let left = receive(&mut a.wire);
+    assert_eq!(left.request_id, 0);
+    assert_eq!(left.message, ServerMessage::ClientLeft { client_id: 2 });
+}
+
+#[test]
+fn retries_and_sequential_id_reuse_follow_revision_rules() {
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    let mut b = Client::join(&server, 2, 0, "");
+    let (mut al, mut bl) = (StreamLog::default(), StreamLog::default());
+    let x = op(Kind::Insert, 0, 0, "x");
+    queue_edit(&mut a, 10, 0, x.clone());
+    collect_replies(&mut a, &mut al, 1);
+    assert!(race_result(&mut al, 10, 1));
+    finish_stream(&mut a, &mut al, 901, "x", 1);
+    finish_stream(&mut b, &mut bl, 901, "x", 1);
+    queue_edit(&mut a, 10, 0, x.clone());
+    collect_replies(&mut a, &mut al, 1);
+    assert!(!race_result(&mut al, 10, 1));
+    finish_stream(&mut a, &mut al, 902, "x", 1);
+    for _ in 0..2 {
+        queue_edit(&mut a, 11, 1, op(Kind::Insert, 0, 0, ""));
+        collect_replies(&mut a, &mut al, 1);
+        assert_eq!(
+            take_reply(&mut al, 11),
+            ServerMessage::EditOk {
+                revision: 1,
+                changed: false
+            }
+        );
+    }
+    finish_stream(&mut a, &mut al, 903, "x", 1);
+    finish_stream(&mut b, &mut bl, 903, "x", 1);
+    let y = op(Kind::Insert, 1, 1, "y");
+    queue_edit(&mut a, 10, 1, y.clone());
+    collect_replies(&mut a, &mut al, 1);
+    assert!(race_result(&mut al, 10, 2));
+    finish_stream(&mut a, &mut al, 904, "xy", 2);
+    finish_stream(&mut b, &mut bl, 904, "xy", 2);
+    let expected = [(1, 0, 1, x), (1, 1, 2, y)];
+    check_updates(&al, &expected);
+    check_updates(&bl, &expected);
+    assert_state(&server, &[&a, &b], "xy", 2);
+}
+
+#[test]
+fn replica_rejects_duplicate_outstanding_id_without_replacing_it() {
+    let mut replica = Replica::new(1, 0, "");
+    assert!(replica.try_begin_edit(42, 0));
+    assert!(!replica.try_begin_edit(42, 1));
+    assert!(!replica.try_begin_edit(0, 0));
+    assert_eq!(replica.pending_edits.get(&42), Some(&0));
+    replica.on_edit_ok(42, 1, true);
+    assert!(replica.try_begin_edit(42, 1));
+}
+
+#[test]
+fn server_currently_accepts_zero_and_repeated_ids() {
+    // Characterize current behavior pending the owner's request-ID decision.
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    a.wire.send_resync(0).unwrap();
+    let zero = receive(&mut a.wire);
+    assert_eq!(zero.request_id, 0);
+    assert_eq!(
+        zero.message,
+        ServerMessage::Snapshot {
+            revision: 0,
+            document: "".into()
+        }
+    );
+    a.wire
+        .send_edit(42, 0, op(Kind::Insert, 0, 0, "x"))
+        .unwrap();
+    a.wire
+        .send_edit(42, 0, op(Kind::Insert, 0, 0, "y"))
+        .unwrap();
+    let ok = receive(&mut a.wire);
+    assert_eq!(ok.request_id, 42);
+    assert_eq!(
+        ok.message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    );
+    let update = receive(&mut a.wire);
+    assert_eq!(a.replica.receive_update(&update), UpdateResult::Applied);
+    let rejected = receive(&mut a.wire);
+    assert_eq!(rejected.request_id, 42);
+    assert_eq!(
+        rejected.message,
+        ServerMessage::EditRejected {
+            code: ErrorCode::StaleRevision,
+            current_revision: 1,
+        }
+    );
+    a.barrier(901, 1, "x");
+    assert_state(&server, &[&a], "x", 1);
+}
+
+fn raw_rejection(
+    client: &mut Client,
+    request: u64,
+    base: u64,
+    operation: Operation,
+    code: ErrorCode,
+    revision: u64,
+) {
+    let before = client.replica.state();
+    client.wire.send_edit(request, base, operation).unwrap();
+    let frame = receive(&mut client.wire);
+    assert_eq!(frame.request_id, request);
+    assert_eq!(
+        frame.message,
+        ServerMessage::EditRejected {
+            code,
+            current_revision: revision
+        }
+    );
+    assert_eq!(client.replica.state(), before);
+}
+
+#[test]
+fn stale_future_noop_and_error_precedence() {
+    let server = Server::start_with("é");
+    let mut a = Client::join(&server, 1, 0, "é");
+    let mut b = Client::join(&server, 2, 0, "é");
+    let mut text = String::from("é");
+    for base in 0..5 {
+        edit(
+            &mut a,
+            Some(&mut b),
+            100 + base,
+            op(Kind::Insert, 0, 0, "x"),
+            true,
+        );
+        text.insert(0, 'x');
+        // Raw requests deliberately bypass the replica's resync guard.
+        raw_rejection(
+            &mut b,
+            200 + base,
+            0,
+            op(Kind::Insert, 0, 0, "old"),
+            ErrorCode::StaleRevision,
+            base + 1,
+        );
+        b.barrier(900, base + 1, &text);
+        assert_state(&server, &[&a, &b], &text, base + 1);
+    }
+    for (id, base) in [(301, 4), (302, 0), (303, 6), (304, 105), (305, u64::MAX)] {
+        raw_rejection(
+            &mut b,
+            id,
+            base,
+            op(Kind::Insert, 0, 0, "z"),
+            ErrorCode::StaleRevision,
+            5,
+        );
+    }
+    for (id, operation, code) in [
+        (306, op(Kind::Insert, 0, 0, ""), ErrorCode::StaleRevision),
+        (307, op(Kind::Delete, 1, 1, ""), ErrorCode::StaleRevision),
+        (308, op(Kind::Insert, 0, 1, "x"), ErrorCode::InvalidOp),
+        (309, op(Kind::Delete, 0, 1, "x"), ErrorCode::InvalidOp),
+        (
+            310,
+            op(Kind::Delete, 999, 1000, ""),
+            ErrorCode::StaleRevision,
+        ),
+        (311, op(Kind::Delete, 6, 7, ""), ErrorCode::StaleRevision),
+    ] {
+        raw_rejection(&mut b, id, 0, operation, code, 5);
+    }
+    // The EDIT fits the frame envelope while exceeding the UPDATE text cap.
+    raw_rejection(
+        &mut b,
+        312,
+        0,
+        op(
+            Kind::Insert,
+            0,
+            0,
+            &"x".repeat(clementine::protocol::PROTOCOL_MAX_EDIT_TEXT_BYTES + 1),
+        ),
+        ErrorCode::Limit,
+        5,
+    );
+    a.barrier(901, 5, &text);
+    b.barrier(901, 5, &text);
+    assert_state(&server, &[&a, &b], &text, 5);
+    b.resync(400, 5, &text);
+    edit(&mut b, Some(&mut a), 401, op(Kind::Insert, 0, 0, "!"), true);
+    text.insert(0, '!');
+    assert_state(&server, &[&a, &b], &text, 6);
+}
+
+#[test]
+fn malformed_and_late_updates_respect_resync() {
+    let insert = op(Kind::Insert, 0, 0, "x");
+    for (base, next) in [(u64::MAX, 0), (5, 3), (1, 1)] {
+        let mut replica = Replica::new(2, 4, "a");
+        assert_eq!(
+            replica.apply_update(1, base, next, &insert),
+            UpdateResult::Resync
+        );
+        assert!(replica.needs_resync);
+        assert_eq!(replica.state(), ("a".into(), 4));
+    }
+    let mut replica = Replica::new(2, 0, "");
+    // A self-origin gap must still be detected.
+    assert_eq!(replica.apply_update(2, 1, 2, &insert), UpdateResult::Resync);
+    assert_eq!(replica.apply_update(1, 0, 1, &insert), UpdateResult::Resync);
+    assert_eq!(replica.state(), ("".into(), 0));
+    replica.begin_resync(50);
+    assert!(!replica.install_snapshot(49, 2, "xx"));
+    assert!(!replica.install_snapshot(50, 2, "bad\0text"));
+    assert!(replica.install_snapshot(50, 2, "xx"));
+    assert_eq!(
+        replica.apply_update(1, 1, 2, &insert),
+        UpdateResult::Duplicate
+    );
+    assert_eq!(
+        replica.apply_update(1, 0, 1, &insert),
+        UpdateResult::Duplicate
+    );
+    assert_eq!(
+        replica.apply_update(1, 2, 3, &insert),
+        UpdateResult::Applied
+    );
+    assert_eq!(replica.state(), ("xxx".into(), 3));
+    assert!(!replica.needs_resync);
+    assert_eq!(replica.apply_update(1, 4, 5, &insert), UpdateResult::Resync);
+    assert_eq!(replica.state(), ("xxx".into(), 3));
+}
+
+#[test]
+fn acknowledgements_and_stale_rejections_do_not_overwrite_replica_state() {
+    let insert = op(Kind::Insert, 0, 0, "x");
+    let mut replica = Replica::new(2, 0, "");
+    replica.begin_edit(10, 0);
+    replica.begin_resync(20);
+    replica.on_edit_ok(10, 1, true);
+    assert!(replica.pending_edits.is_empty());
+    assert!(replica.needs_resync);
+    assert_eq!(replica.pending_resync, Some(20));
+    assert_eq!(replica.state(), ("".into(), 0));
+    assert!(replica.install_snapshot(20, 1, "x"));
+
+    let mut late = Replica::new(2, 0, "");
+    late.begin_edit(12, 0);
+    late.begin_resync(21);
+    assert!(late.install_snapshot(21, 1, "x"));
+    late.on_edit_ok(12, 1, true);
+    assert!(late.pending_edits.is_empty());
+    assert!(!late.needs_resync);
+    assert_eq!(late.state(), ("x".into(), 1));
+
+    // Existing Replica conservatively requests a snapshot even when an
+    // UPDATE has already brought it to the rejection's current revision.
+    let mut current = Replica::new(2, 0, "");
+    current.begin_edit(11, 0);
+    assert_eq!(
+        current.apply_update(1, 0, 1, &insert),
+        UpdateResult::Applied
+    );
+    current.on_edit_rejected(11, ErrorCode::StaleRevision);
+    assert!(current.pending_edits.is_empty());
+    assert!(current.needs_resync);
+    assert_eq!(current.state(), ("x".into(), 1));
+}
+
+#[test]
+fn live_snapshot_recovers_a_simulated_gap() {
+    let server = Server::start_with("");
+    let mut a = Client::join(&server, 1, 0, "");
+    let mut b = Client::join(&server, 2, 0, "");
+    let (mut al, mut bl) = (StreamLog::default(), StreamLog::default());
+    queue_edit(&mut a, 10, 0, op(Kind::Insert, 0, 0, "x"));
+    collect_replies(&mut a, &mut al, 1);
+    assert!(race_result(&mut al, 10, 1));
+    assert_eq!(
+        b.replica
+            .apply_update(1, 1, 2, &op(Kind::Insert, 0, 0, "z")),
+        UpdateResult::Resync
+    );
+    b.replica.begin_resync(20);
+    b.wire.send_resync(20).unwrap();
+    collect_replies(&mut b, &mut bl, 1);
+    let ServerMessage::Snapshot { revision, document } = take_reply(&mut bl, 20) else {
+        panic!("expected snapshot");
+    };
+    assert_eq!((revision, document.as_str()), (1, "x"));
+    assert!(b.replica.install_snapshot(20, revision, &document));
+    finish_stream(&mut a, &mut al, 901, "x", 1);
+    queue_edit(&mut b, 21, 1, op(Kind::Insert, 1, 1, "y"));
+    collect_replies(&mut b, &mut bl, 1);
+    assert!(race_result(&mut bl, 21, 2));
+    finish_stream(&mut a, &mut al, 902, "xy", 2);
+    finish_stream(&mut b, &mut bl, 902, "xy", 2);
+    assert_state(&server, &[&a, &b], "xy", 2);
+}
+
+#[test]
+fn busy_connection_yields_after_sixteen_incoming_frames() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::from_bytes(b"").unwrap()).unwrap();
+    let mut a = SessionClient::connect(dir.socket()).unwrap();
+    let mut b = SessionClient::connect(dir.socket()).unwrap();
+    for (wire, id) in [(&mut a, 1), (&mut b, 2)] {
+        wire.set_read_timeout(Some(TIMEOUT)).unwrap();
+        wire.send(Frame {
+            request_id: 1,
+            message: ClientMessage::Hello,
+        })
+        .unwrap();
+        server.step().unwrap();
+        let welcome = receive(wire);
+        assert_eq!(welcome.request_id, 1);
+        assert_eq!(
+            welcome.message,
+            ServerMessage::Welcome {
+                client_id: id,
+                revision: 0,
+                document: "".into(),
+            }
+        );
+    }
+    for id in 10..30 {
+        a.send_resync(id).unwrap();
+    }
+    let mut ar = Replica::new(1, 0, "");
+    let mut br = Replica::new(2, 0, "");
+    br.begin_edit(40, 0);
+    b.send_edit(40, 0, op(Kind::Insert, 0, 0, "b")).unwrap();
+    server.step().unwrap();
+    assert_eq!(server.document().revision(), 1);
+    assert_eq!(server.document().serialize(), "b");
+    let ok = receive(&mut b);
+    assert_eq!(ok.request_id, 40);
+    assert_eq!(
+        ok.message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    );
+    br.on_edit_ok(40, 1, true);
+    let update = receive(&mut b);
+    assert_eq!(br.receive_update(&update), UpdateResult::Applied);
+    for id in 10..26 {
+        let snapshot = receive(&mut a);
+        assert_eq!(snapshot.request_id, id);
+        assert_eq!(
+            snapshot.message,
+            ServerMessage::Snapshot {
+                revision: 0,
+                document: "".into()
+            }
+        );
+    }
+    server.step().unwrap();
+    let update = receive(&mut a);
+    assert_eq!(ar.receive_update(&update), UpdateResult::Applied);
+    for id in 26..30 {
+        let snapshot = receive(&mut a);
+        assert_eq!(snapshot.request_id, id);
+        assert_eq!(
+            snapshot.message,
+            ServerMessage::Snapshot {
+                revision: 1,
+                document: "b".into()
+            }
+        );
+    }
+    let expected = (server.document().serialize(), server.document().revision());
+    assert_eq!(ar.state(), expected);
+    assert_eq!(br.state(), expected);
+    assert!(br.pending_edits.is_empty());
+    server.shutdown().unwrap();
 }
