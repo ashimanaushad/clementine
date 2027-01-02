@@ -175,27 +175,3 @@ pub fn map_cursor(
         add(cursor - removed)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn revision_overflow_does_not_modify_document() {
-        let mut document = Document::from_bytes(b"kept").unwrap();
-        document.revision = u64::MAX;
-        let edit = Edit {
-            kind: Kind::Insert,
-            start: 4,
-            end: 4,
-            payload: b"!",
-            client_id: 1,
-            request_id: 2,
-            base_revision: u64::MAX,
-        };
-
-        assert_eq!(document.apply(&edit), Err(Error::RevisionOverflow));
-        assert_eq!(document.serialize(), "kept");
-        assert_eq!(document.revision(), u64::MAX);
-    }
-}

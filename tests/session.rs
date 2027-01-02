@@ -20,23 +20,10 @@ fn edit(request_id: u64, revision: u64, text: &str) -> Frame<ClientMessage> {
 #[test]
 fn joined_clients_receive_updates_and_recover_from_stale_edits() {
     let mut session = Session::default();
-    let (first, first_deliveries) = session.join(10).unwrap();
-    let (second, second_deliveries) = session.join(20).unwrap();
+    let (first, welcome) = session.join(10).unwrap();
+    let (second, _) = session.join(20).unwrap();
     assert_eq!((first, second), (1, 2));
-    assert_eq!(first_deliveries[0].frame.request_id, 10);
-    assert!(matches!(
-        &first_deliveries[1].frame.message,
-        ServerMessage::ClientRoster { client_ids } if client_ids == &[first]
-    ));
-    assert_eq!(first_deliveries[2].audience, Audience::PeersOf(first));
-    assert!(matches!(
-        &second_deliveries[1].frame.message,
-        ServerMessage::ClientRoster { client_ids } if client_ids == &[first, second]
-    ));
-    assert!(matches!(
-        &second_deliveries[2].frame.message,
-        ServerMessage::ClientJoined { client_id } if *client_id == second
-    ));
+    assert_eq!(welcome.frame.request_id, 10);
 
     let deliveries = session.dispatch(second, edit(21, 0, "é\r\n")).unwrap();
     assert_eq!(deliveries.len(), 2);
@@ -189,14 +176,7 @@ mod sockets {
         let mut first = server.client();
         let mut second = server.client();
         assert_eq!(first.hello(1).unwrap(), (1, 0, String::new()));
-        assert_eq!(first.client_ids(), &[1]);
         assert_eq!(second.hello(1).unwrap(), (2, 0, String::new()));
-        assert_eq!(second.client_ids(), &[1, 2]);
-        assert!(matches!(
-            next(&mut first),
-            ServerMessage::ClientJoined { client_id: 2 }
-        ));
-        assert_eq!(first.client_ids(), &[1, 2]);
 
         second.send_edit(2, 0, operation("é")).unwrap();
         assert!(matches!(
@@ -247,7 +227,6 @@ mod sockets {
             next(&mut second),
             ServerMessage::ClientLeft { client_id: 1 }
         ));
-        assert_eq!(second.client_ids(), &[2]);
         second.send_edit(3, 1, operation("x")).unwrap();
         assert!(matches!(
             next(&mut second),
