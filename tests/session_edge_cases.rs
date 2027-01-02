@@ -606,3 +606,21 @@ fn shutdown_is_idempotent_and_does_not_remove_a_later_session() {
     assert!(dir.socket().exists());
     let _client = join(&mut second, &dir);
 }
+
+#[test]
+fn shutdown_does_not_remove_replacement_socket_bound_while_original_is_active() {
+    let dir = TestDir::new();
+    let mut original = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+
+    // Simulate the original path being replaced while its listener is still
+    // alive. The replacement server must retain ownership of the new path.
+    fs::remove_file(dir.socket()).unwrap();
+    let mut replacement = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    original.shutdown().unwrap();
+
+    assert!(dir.socket().exists());
+    let _client = join(&mut replacement, &dir);
+    assert_eq!(replacement.document().revision(), 0);
+    replacement.shutdown().unwrap();
+    assert!(!dir.socket().exists());
+}

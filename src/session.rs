@@ -216,6 +216,7 @@ impl Session {
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -345,6 +346,33 @@ struct Connection {
     closing: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl SocketIdentity {
+    fn at_path(path: &Path) -> io::Result<Self> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+/// Remove a socket path only while it still names the socket created by this
+/// server. A replacement path belongs to its current owner.
+fn remove_owned_socket(path: &Path, identity: SocketIdentity) -> io::Result<()> {
+    match SocketIdentity::at_path(path) {
+        Ok(current) if current == identity => std::fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 impl Connection {
     fn queue(&mut self, frame: &Frame<ServerMessage>) -> Result<(), CodecError> {
         self.outgoing.push_back(OutFrame {
@@ -390,6 +418,7 @@ impl Connection {
 pub struct SessionServer {
     listener: Option<SocketGuard>,
     path: Option<PathBuf>,
+    socket_identity: SocketIdentity,
     session: Session,
     connections: Vec<Connection>,
 }
@@ -398,23 +427,31 @@ impl SessionServer {
     pub fn bind(path: impl AsRef<Path>, document: Document) -> Result<Self, SessionIoError> {
         let path = path.as_ref().to_path_buf();
         let listener = UnixListener::bind(&path)?;
+        let socket_identity = match SocketIdentity::at_path(&path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                drop(listener);
+                return Err(error.into());
+            }
+        };
         // Session sockets are local capabilities; keep access private to the
         // user who created the session.
         if let Err(error) =
             std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
         {
             drop(listener);
-            let _ = std::fs::remove_file(&path);
+            let _ = remove_owned_socket(&path, socket_identity);
             return Err(error.into());
         }
         if let Err(error) = listener.set_nonblocking(true) {
             drop(listener);
-            let _ = std::fs::remove_file(&path);
+            let _ = remove_owned_socket(&path, socket_identity);
             return Err(error.into());
         }
         Ok(Self {
             listener: Some(SocketGuard::new(listener)),
             path: Some(path),
+            socket_identity,
             session: Session::new(document),
             connections: Vec::new(),
         })
@@ -588,11 +625,7 @@ impl SessionServer {
             }
         }
         if let Some(path) = self.path.as_ref() {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            remove_owned_socket(path, self.socket_identity)?;
             self.path = None;
         }
         Ok(())
