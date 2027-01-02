@@ -409,6 +409,153 @@ fn invalid_envelopes_return_specific_errors_and_close() {
 }
 
 #[test]
+fn edit_before_hello_is_fatal_invalid_state() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut stream = connect(&dir);
+    stream.write_all(&edit(0)).unwrap();
+    server.step().unwrap();
+
+    let response = receive(&mut stream);
+    assert_eq!(response.request_id, 0);
+    assert_eq!(
+        response.message,
+        ServerMessage::Error {
+            code: ErrorCode::InvalidState,
+            supported_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn second_hello_after_registration_is_fatal_invalid_state() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut stream = join(&mut server, &dir);
+    send_frame(&mut stream, 2, ClientMessage::Hello);
+    server.step().unwrap();
+
+    let response = receive(&mut stream);
+    assert_eq!(response.request_id, 0);
+    assert_eq!(
+        response.message,
+        ServerMessage::Error {
+            code: ErrorCode::InvalidState,
+            supported_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn server_echoes_request_ids_for_edit_and_snapshot_responses() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut first = join(&mut server, &dir);
+    let mut second = join(&mut server, &dir);
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
+
+    let edit_request_id = 41;
+    send_frame(
+        &mut second,
+        edit_request_id,
+        ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 0,
+                end: 0,
+                text: "a".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    let edit_ok = receive(&mut second);
+    assert_eq!(edit_ok.request_id, edit_request_id);
+    assert!(matches!(
+        edit_ok.message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    ));
+    assert_eq!(receive(&mut second).request_id, 0);
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::Update { .. }
+    ));
+
+    let rejected_request_id = 42;
+    send_frame(
+        &mut second,
+        rejected_request_id,
+        ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 0,
+                end: 0,
+                text: "stale".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    let rejected = receive(&mut second);
+    assert_eq!(rejected.request_id, rejected_request_id);
+    assert!(matches!(
+        rejected.message,
+        ServerMessage::EditRejected {
+            code: ErrorCode::StaleRevision,
+            current_revision: 1
+        }
+    ));
+
+    let snapshot_request_id = 43;
+    send_frame(
+        &mut second,
+        snapshot_request_id,
+        ClientMessage::ResyncRequest,
+    );
+    server.step().unwrap();
+    let snapshot = receive(&mut second);
+    assert_eq!(snapshot.request_id, snapshot_request_id);
+    assert_eq!(
+        snapshot.message,
+        ServerMessage::Snapshot {
+            revision: 1,
+            document: "a".into(),
+        }
+    );
+}
+
+#[test]
+fn zero_request_id_is_fatal_malformed_frame() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut invalid_hello = hello();
+    invalid_hello[8..16].fill(0);
+    let mut stream = connect(&dir);
+    stream.write_all(&invalid_hello).unwrap();
+    server.step().unwrap();
+
+    let response = receive(&mut stream);
+    assert_eq!(response.request_id, 0);
+    assert_eq!(
+        response.message,
+        ServerMessage::Error {
+            code: ErrorCode::MalformedFrame,
+            supported_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
 fn version_one_clients_are_rejected_by_the_v2_server() {
     let dir = TestDir::new();
     let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
