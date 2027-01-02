@@ -14,3 +14,5 @@ pub mod session;
 
 pub mod cursor_layout;
 pub mod remote_cursors;
+
+pub mod client_session;

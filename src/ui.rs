@@ -1,11 +1,13 @@
 //! Linux/Unix ncurses adapter. All terminal resources are restored on drop.
 use crate::{
+    client_session::LiveSession,
     cursor,
     cursor_layout::{self, Viewport},
     engine::{self, Affinity, Document, Edit, Kind},
     keymap::{self, Action, Key, Mode},
     remote_cursors::RemoteCursors,
 };
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -51,6 +53,9 @@ impl Terminal {
             }
             if signal(2, on_interrupt) == usize::MAX {
                 return Err("failed to install SIGINT handler");
+            }
+            if signal(15, on_interrupt) == usize::MAX {
+                return Err("failed to install SIGTERM handler");
             }
             let win = initscr();
             if win.is_null() {
@@ -122,17 +127,32 @@ fn decode(code: c_int) -> Key {
 }
 
 pub fn run() -> Result<bool, &'static str> {
+    run_with_session(None)
+}
+
+pub fn run_with_session(session: Option<(LiveSession, Document)>) -> Result<bool, &'static str> {
+    let (mut live, mut doc) = match session {
+        Some((live, doc)) => (Some(live), doc),
+        None => (None, Document::new()),
+    };
     let term = Terminal::open()?;
-    let mut doc = Document::new();
+    if live.is_some() {
+        unsafe {
+            wtimeout(term.0, 10);
+        }
+    }
     let mut mode = Mode::Normal;
     let mut command = String::new();
     let mut status = String::from("Welcome to Clementine!");
-    // Standalone mode has no connected peers.
-    let remote_cursors = RemoteCursors::default();
+    let mut remote_cursors = RemoteCursors::default();
+    let mut keys = VecDeque::new();
     let mut cursor_pos = 0;
     let mut top = 0;
     let mut request_id = 1u64;
     while !INTERRUPTED.load(Ordering::Relaxed) {
+        if let Some(session) = live.as_mut() {
+            session.poll(&mut doc, &mut remote_cursors, &mut cursor_pos, &mut status);
+        }
         let text = doc.serialize();
         let (height, width) = unsafe { (getmaxy(term.0), getmaxx(term.0)) };
         if height < 1 || width < 1 {
@@ -159,7 +179,21 @@ pub fn run() -> Result<bool, &'static str> {
             if line - top >= rows {
                 top = line - rows + 1;
             }
-            term.put(0, 0, "Welcome to Clementine!", width - 1)?;
+            if let Some(session) = live.as_ref() {
+                let connection = if session.connected {
+                    "Connected"
+                } else {
+                    "DISCONNECTED"
+                };
+                let peers = remote_cursors.iter().count();
+                let header = format!(
+                    "Client {} | rev {} | {} | peers {}",
+                    session.id, session.revision, connection, peers
+                );
+                term.put(0, 0, &header, width - 1)?;
+            } else {
+                term.put(0, 0, "Welcome to Clementine!", width - 1)?;
+            }
             let title = match mode {
                 Mode::Normal => "-- NORMAL MODE --",
                 Mode::Insert => "-- INSERT MODE --",
@@ -184,7 +218,11 @@ pub fn run() -> Result<bool, &'static str> {
                 term.put(height - 1, 0, ":", 1)?;
                 term.put(height - 1, 1, &command, width - 2)?;
             } else {
-                let message = format!("Length: {} | MOCK - NOT SAVED | {}", text.len(), status);
+                let message = if live.is_some() {
+                    format!("Length: {} | {}", text.len(), status)
+                } else {
+                    format!("Length: {} | MOCK - NOT SAVED | {}", text.len(), status)
+                };
                 term.put(height - 1, 0, &message, width - 1)?;
             }
             // Drawing overlays changes ncurses' position. Restore the local
@@ -201,10 +239,25 @@ pub fn run() -> Result<bool, &'static str> {
             return Err("failed to render terminal");
         }
         let code = unsafe { wgetch(term.0) };
-        if code == -1 || height < 5 || width < 2 {
+        if code != -1 {
+            keys.push_back(decode(code));
+        }
+        if height < 5 || width < 2 {
+            keys.clear();
             continue;
         }
-        let action = keymap::translate(mode, decode(code));
+        let Some(key) = keys.pop_front() else {
+            continue;
+        };
+        let action = keymap::translate(mode, key);
+        let is_edit = matches!(
+            action,
+            Action::Insert(_) | Action::Newline | Action::DeleteBackward
+        );
+        if is_edit && live.as_ref().is_some_and(|session| session.awaiting_edit()) {
+            keys.push_front(key);
+            continue;
+        }
         match action {
             Action::None | Action::Resize => (),
             Action::InsertMode => {
@@ -262,6 +315,23 @@ pub fn run() -> Result<bool, &'static str> {
                     request_id,
                     base_revision: doc.revision(),
                 };
+                if let Some(session) = live.as_mut() {
+                    if !session.can_edit() {
+                        status = session.blocked_status().into();
+                        continue;
+                    }
+                    let operation = crate::protocol::Operation {
+                        kind: op.kind,
+                        start: op.start as u64,
+                        end: op.end as u64,
+                        text: String::from_utf8_lossy(op.payload).into_owned(),
+                    };
+                    match session.edit(operation) {
+                        Ok(()) => status = "Edit pending".into(),
+                        Err(error) => status = format!("Cannot send edit: {error:?}"),
+                    }
+                    continue;
+                }
                 match engine::map_cursor(&op, text.len(), cursor_pos, Affinity::Right)
                     .and_then(|mapped| doc.apply(&op).map(|_| mapped))
                 {

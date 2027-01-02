@@ -609,6 +609,7 @@ impl Drop for SessionServer {
 pub struct SessionClient {
     stream: UnixStream,
     reader: FrameReader,
+    outgoing: VecDeque<OutFrame>,
 }
 
 impl SessionClient {
@@ -616,7 +617,33 @@ impl SessionClient {
         Ok(Self {
             stream: UnixStream::connect(path)?,
             reader: FrameReader::default(),
+            outgoing: VecDeque::new(),
         })
+    }
+
+    /// Enable polling for live clients. Use queue/flush instead of blocking send.
+    pub fn set_nonblocking(&self) -> Result<(), SessionIoError> {
+        Ok(self.stream.set_nonblocking(true)?)
+    }
+
+    pub fn queue(&mut self, frame: Frame<ClientMessage>) -> Result<(), SessionIoError> {
+        self.outgoing.push_back(OutFrame {
+            bytes: encode_client(&frame)?,
+            offset: 0,
+        });
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), SessionIoError> {
+        while let Some(frame) = self.outgoing.front_mut() {
+            match write_full(&mut self.stream, &frame.bytes, &mut frame.offset)? {
+                WriteStatus::WouldBlock => break,
+                WriteStatus::Complete => {
+                    self.outgoing.pop_front();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), SessionIoError> {

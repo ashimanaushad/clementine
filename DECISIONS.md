@@ -93,3 +93,20 @@ uses explicit left or right affinity. See the Rust module APIs for signatures.
 
 ---
 
+
+## 14. P8.5 live two-terminal session
+
+The first live collaboration UI embeds the single-threaded session server in
+`--new SOCKET_PATH`. A second terminal connects with `--join SOCKET_PATH`.
+Closing the host ends the session. Both flags require an explicit path. Running
+without arguments remains the standalone editor.
+
+The baseline remains centralized sequential processing with rejection and
+resynchronization. A stale base revision receives
+`EDIT_REJECTED(StaleRevision, current_revision)`; the client requests a
+snapshot and the user may retry against the refreshed document. Byte offsets
+are never silently applied to a changed document. No automatic rebasing is
+performed.
+
+Only ordered UPDATE messages mutate a client replica, including the origin's
+replica. A disconnected client retains a read-only view until it quits.
