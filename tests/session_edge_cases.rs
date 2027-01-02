@@ -514,6 +514,8 @@ fn server_echoes_request_ids_for_edit_and_snapshot_responses() {
             current_revision: 1
         }
     ));
+    // A rejected edit must not broadcast an update to other clients.
+    no_response(&mut first);
 
     let snapshot_request_id = 43;
     send_frame(
