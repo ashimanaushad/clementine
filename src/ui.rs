@@ -1,0 +1,277 @@
+//! Linux/Unix ncurses adapter. All terminal resources are restored on drop.
+use crate::{
+    cursor,
+    engine::{self, Affinity, Document, Edit, Kind},
+    keymap::{self, Action, Key, Mode},
+};
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+#[link(name = "ncursesw")]
+extern "C" {
+    fn initscr() -> *mut c_void;
+    fn endwin() -> c_int;
+    fn cbreak() -> c_int;
+    fn noecho() -> c_int;
+    fn keypad(win: *mut c_void, enabled: bool) -> c_int;
+    fn wtimeout(win: *mut c_void, delay: c_int);
+    fn wgetch(win: *mut c_void) -> c_int;
+    fn getmaxx(win: *const c_void) -> c_int;
+    fn getmaxy(win: *const c_void) -> c_int;
+    fn werase(win: *mut c_void) -> c_int;
+    fn mvwaddnstr(win: *mut c_void, y: c_int, x: c_int, s: *const c_char, n: c_int) -> c_int;
+    fn wmove(win: *mut c_void, y: c_int, x: c_int) -> c_int;
+    fn wrefresh(win: *mut c_void) -> c_int;
+}
+extern "C" {
+    fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+}
+
+struct Terminal(*mut c_void);
+impl Terminal {
+    fn open() -> Result<Self, &'static str> {
+        // Linux LC_ALL and SIGINT.
+        unsafe {
+            if setlocale(6, b"\0".as_ptr().cast()).is_null() {
+                return Err("failed to configure locale");
+            }
+            if signal(2, on_interrupt) == usize::MAX {
+                return Err("failed to install SIGINT handler");
+            }
+            let win = initscr();
+            if win.is_null() {
+                return Err("failed to initialize terminal");
+            }
+            let terminal = Self(win);
+            if cbreak() == -1 || noecho() == -1 || keypad(win, true) == -1 {
+                return Err("failed to configure terminal");
+            }
+            wtimeout(win, 100);
+            Ok(terminal)
+        }
+    }
+    fn put(&self, y: usize, x: usize, text: &str, width: usize) -> Result<(), &'static str> {
+        if width == 0 || text.is_empty() {
+            return Ok(());
+        }
+        let bytes = text.as_bytes();
+        let count = bytes.len().min(width);
+        let rc = unsafe {
+            mvwaddnstr(
+                self.0,
+                y as c_int,
+                x as c_int,
+                bytes.as_ptr().cast(),
+                count as c_int,
+            )
+        };
+        if rc == -1 {
+            Err("failed to render terminal")
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        unsafe {
+            endwin();
+        }
+    }
+}
+
+fn decode(code: c_int) -> Key {
+    match code {
+        27 => Key::Escape,
+        10 | 13 | 0o527 => Key::Enter,
+        127 | 8 | 0o407 => Key::Backspace,
+        0o404 => Key::Left,
+        0o405 => Key::Right,
+        0o403 => Key::Up,
+        0o402 => Key::Down,
+        0o632 => Key::Resize,
+        0..=255 => Key::Char(code as u8),
+        _ => Key::Other,
+    }
+}
+
+pub fn run() -> Result<bool, &'static str> {
+    let term = Terminal::open()?;
+    let mut doc = Document::new();
+    let mut mode = Mode::Normal;
+    let mut command = String::new();
+    let mut status = String::from("Welcome to Clementine!");
+    let mut cursor_pos = 0;
+    let mut top = 0;
+    let mut request_id = 1u64;
+    while !INTERRUPTED.load(Ordering::Relaxed) {
+        let text = doc.serialize();
+        let (height, width) = unsafe { (getmaxy(term.0), getmaxx(term.0)) };
+        if height < 1 || width < 1 {
+            return Err("invalid terminal dimensions");
+        }
+        let (height, width) = (height as usize, width as usize);
+        if unsafe { werase(term.0) } == -1 {
+            return Err("failed to render terminal");
+        }
+        if height < 5 || width < 2 {
+            term.put(
+                0,
+                0,
+                "Terminal too small. Resize it.",
+                width.saturating_sub(1),
+            )?;
+        } else {
+            let (line, col) = crate::text_position::from_offset(text.as_bytes(), cursor_pos, false)
+                .map_err(|_| "invalid cursor")?;
+            let rows = height - 4;
+            if line < top {
+                top = line;
+            }
+            if line - top >= rows {
+                top = line - rows + 1;
+            }
+            term.put(0, 0, "Welcome to Clementine!", width - 1)?;
+            let title = match mode {
+                Mode::Normal => "-- NORMAL MODE --",
+                Mode::Insert => "-- INSERT MODE --",
+                Mode::Command => "-- COMMAND MODE --",
+            };
+            term.put(1, 0, title, width - 1)?;
+            for (i, row) in text.split('\n').skip(top).take(rows).enumerate() {
+                // Current keyboard input is ASCII. Keep UTF-8 boundaries when clipping.
+                let mut end = row.len().min(width - 1);
+                while !row.is_char_boundary(end) {
+                    end -= 1;
+                }
+                term.put(i + 3, 0, &row[..end], width - 1)?;
+            }
+            if mode == Mode::Command {
+                term.put(height - 1, 0, ":", 1)?;
+                term.put(height - 1, 1, &command, width - 2)?;
+                unsafe {
+                    wmove(
+                        term.0,
+                        (height - 1) as c_int,
+                        (command.len() + 1).min(width - 1) as c_int,
+                    );
+                }
+            } else {
+                let message = format!("Length: {} | MOCK - NOT SAVED | {}", text.len(), status);
+                term.put(height - 1, 0, &message, width - 1)?;
+                if col < width - 1 {
+                    unsafe {
+                        wmove(term.0, (3 + line - top) as c_int, col as c_int);
+                    }
+                }
+            }
+        }
+        if unsafe { wrefresh(term.0) } == -1 {
+            return Err("failed to render terminal");
+        }
+        let code = unsafe { wgetch(term.0) };
+        if code == -1 || height < 5 || width < 2 {
+            continue;
+        }
+        let action = keymap::translate(mode, decode(code));
+        match action {
+            Action::None | Action::Resize => (),
+            Action::InsertMode => {
+                mode = Mode::Insert;
+                status = "INSERT mode - type text".into();
+            }
+            Action::CommandMode => {
+                mode = Mode::Command;
+                command.clear();
+            }
+            Action::NormalMode => {
+                mode = Mode::Normal;
+                status = "NORMAL mode".into();
+            }
+            Action::Left => {
+                if cursor_pos > 0
+                    && (mode == Mode::Insert || text.as_bytes()[cursor_pos - 1] != b'\n')
+                {
+                    cursor_pos = cursor::previous(&text, cursor_pos);
+                }
+            }
+            Action::Right => {
+                if cursor_pos < text.len()
+                    && (mode == Mode::Insert || text.as_bytes()[cursor_pos] != b'\n')
+                {
+                    cursor_pos = cursor::next(&text, cursor_pos);
+                }
+            }
+            Action::Up | Action::Down => {
+                cursor_pos = cursor::vertical(&text, cursor_pos, action == Action::Down)
+            }
+            Action::Insert(_) | Action::Newline | Action::DeleteBackward => {
+                if action == Action::DeleteBackward && cursor_pos == 0 {
+                    continue;
+                }
+                let byte = match action {
+                    Action::Insert(c) => c,
+                    _ => b'\n',
+                };
+                let deleting = action == Action::DeleteBackward;
+                let op = Edit {
+                    kind: if deleting { Kind::Delete } else { Kind::Insert },
+                    start: if deleting {
+                        cursor::previous(&text, cursor_pos)
+                    } else {
+                        cursor_pos
+                    },
+                    end: cursor_pos,
+                    payload: if deleting {
+                        &[]
+                    } else {
+                        std::slice::from_ref(&byte)
+                    },
+                    client_id: 1,
+                    request_id,
+                    base_revision: doc.revision(),
+                };
+                match engine::map_cursor(&op, text.len(), cursor_pos, Affinity::Right)
+                    .and_then(|mapped| doc.apply(&op).map(|_| mapped))
+                {
+                    Ok(mapped) => {
+                        cursor_pos = mapped;
+                        request_id = request_id.wrapping_add(1);
+                        status = "Document updated".into();
+                    }
+                    Err(e) => status = format!("Error: {e:?}"),
+                }
+            }
+            Action::Append(c) => {
+                if command.len() < 63 {
+                    command.push(c as char);
+                }
+            }
+            Action::CommandBackspace => {
+                command.pop();
+            }
+            Action::Cancel => {
+                command.clear();
+                mode = Mode::Normal;
+            }
+            Action::Submit => {
+                if command == "q" || command == "q!" {
+                    return Ok(false);
+                }
+                if !command.is_empty() {
+                    status = "Error: Unknown command".into();
+                }
+                command.clear();
+                mode = Mode::Normal;
+            }
+        }
+    }
+    Ok(true)
+}
