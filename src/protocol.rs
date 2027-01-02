@@ -1,11 +1,11 @@
-//! Binary representation of protocol v2 messages.
+//! Binary representation of protocol v1 messages.
 //!
 //! This module serializes and deserializes well-formed messages. Session policy,
 //! stream handling and comprehensive frame validation are separate work.
 use crate::engine::{Error as EngineError, Kind};
 
 pub const MAGIC: [u8; 4] = *b"CLM1";
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 1;
 pub const HEADER_BYTES: usize = 20;
 pub const PROTOCOL_MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const EDIT_FIXED_BYTES: usize = 32;
@@ -13,10 +13,6 @@ pub const EDIT_FRAME_MAX_TEXT_BYTES: usize = 1_048_544;
 pub const PROTOCOL_MAX_EDIT_TEXT_BYTES: usize = 1_048_528;
 pub const WELCOME_FIXED_BYTES: usize = 20;
 pub const PROTOCOL_MAX_WELCOME_DOC_BYTES: usize = 1_048_556;
-pub const CLIENT_ROSTER_FIXED_BYTES: usize = 4;
-pub const CLIENT_ROSTER_ENTRY_BYTES: usize = 8;
-pub const PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS: usize =
-    (PROTOCOL_MAX_PAYLOAD_BYTES - CLIENT_ROSTER_FIXED_BYTES) / CLIENT_ROSTER_ENTRY_BYTES;
 pub const UPDATE_FIXED_BYTES: usize = 48;
 pub const SNAPSHOT_FIXED_BYTES: usize = 12;
 pub const PROTOCOL_MAX_SNAPSHOT_DOC_BYTES: usize = 1_048_564;
@@ -170,12 +166,6 @@ pub enum ServerMessage {
     ClientLeft {
         client_id: u64,
     },
-    ClientRoster {
-        client_ids: Vec<u64>,
-    },
-    ClientJoined {
-        client_id: u64,
-    },
     Snapshot {
         revision: u64,
         document: String,
@@ -263,14 +253,6 @@ pub fn encode_client(frame: &Frame<ClientMessage>) -> Result<Vec<u8>, CodecError
 }
 
 pub fn encode_server(frame: &Frame<ServerMessage>) -> Result<Vec<u8>, CodecError> {
-    if frame.request_id != 0
-        && matches!(
-            &frame.message,
-            ServerMessage::ClientRoster { .. } | ServerMessage::ClientJoined { .. }
-        )
-    {
-        return Err(CodecError::InvalidFormat);
-    }
     let mut body = Vec::new();
     let tag = match &frame.message {
         ServerMessage::Welcome {
@@ -335,29 +317,6 @@ pub fn encode_server(frame: &Frame<ServerMessage>) -> Result<Vec<u8>, CodecError
             put_text(&mut body, document)?;
             12
         }
-        ServerMessage::ClientRoster { client_ids } => {
-            if client_ids.is_empty()
-                || client_ids.len() > PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS
-                || client_ids.contains(&0)
-                || client_ids.windows(2).any(|pair| pair[0] >= pair[1])
-            {
-                return Err(CodecError::InvalidFormat);
-            }
-            let count =
-                u32::try_from(client_ids.len()).map_err(|_| CodecError::LengthConversion)?;
-            put_u32(&mut body, count);
-            for id in client_ids {
-                put_u64(&mut body, *id);
-            }
-            13
-        }
-        ServerMessage::ClientJoined { client_id } => {
-            if *client_id == 0 {
-                return Err(CodecError::InvalidFormat);
-            }
-            put_u64(&mut body, *client_id);
-            14
-        }
     };
     envelope(tag, frame.request_id, body)
 }
@@ -407,23 +366,13 @@ impl<'a> Reader<'a> {
             3 => Kind::Replace,
             _ => return Err(CodecError::UnknownValue),
         };
-        if self.take(3)? != [0, 0, 0] {
-            return Err(CodecError::InvalidFormat);
-        }
+        self.take(3)?;
         Ok(Operation {
             kind,
             start: self.u64()?,
             end: self.u64()?,
             text: self.text()?,
         })
-    }
-
-    fn finish(self) -> Result<(), CodecError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(CodecError::InvalidFormat)
-        }
     }
 }
 
@@ -436,17 +385,11 @@ fn open(bytes: &[u8]) -> Result<(u16, u64, Reader<'_>), CodecError> {
     let request_id = r.u64()?;
     let len = usize::try_from(r.u32()?).map_err(|_| CodecError::LengthConversion)?;
     let body = r.take(len)?;
-    if !r.0.is_empty() {
-        return Err(CodecError::InvalidFormat);
-    }
     Ok((tag, request_id, Reader(body)))
 }
 
 pub fn decode_client(bytes: &[u8]) -> Result<Frame<ClientMessage>, CodecError> {
     let (tag, request_id, mut r) = open(bytes)?;
-    if request_id == 0 {
-        return Err(CodecError::InvalidFormat);
-    }
     let message = match tag {
         1 => ClientMessage::Hello,
         3 => ClientMessage::Edit {
@@ -461,7 +404,6 @@ pub fn decode_client(bytes: &[u8]) -> Result<Frame<ClientMessage>, CodecError> {
         11 => ClientMessage::ResyncRequest,
         _ => return Err(CodecError::UnknownValue),
     };
-    r.finish()?;
     Ok(Frame {
         request_id,
         message,
@@ -510,43 +452,8 @@ pub fn decode_server(bytes: &[u8]) -> Result<Frame<ServerMessage>, CodecError> {
             revision: r.u64()?,
             document: r.text()?,
         },
-        13 => {
-            if request_id != 0 {
-                return Err(CodecError::InvalidFormat);
-            }
-            let count = usize::try_from(r.u32()?).map_err(|_| CodecError::LengthConversion)?;
-            let expected_bytes = count
-                .checked_mul(CLIENT_ROSTER_ENTRY_BYTES)
-                .ok_or(CodecError::InvalidFormat)?;
-            if count == 0
-                || count > PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS
-                || r.0.len() != expected_bytes
-            {
-                return Err(CodecError::InvalidFormat);
-            }
-            let mut client_ids = Vec::with_capacity(count);
-            for _ in 0..count {
-                let id = r.u64()?;
-                if id == 0 || client_ids.last().is_some_and(|previous| *previous >= id) {
-                    return Err(CodecError::InvalidFormat);
-                }
-                client_ids.push(id);
-            }
-            ServerMessage::ClientRoster { client_ids }
-        }
-        14 => {
-            if request_id != 0 {
-                return Err(CodecError::InvalidFormat);
-            }
-            let client_id = r.u64()?;
-            if client_id == 0 {
-                return Err(CodecError::InvalidFormat);
-            }
-            ServerMessage::ClientJoined { client_id }
-        }
         _ => return Err(CodecError::UnknownValue),
     };
-    r.finish()?;
     Ok(Frame {
         request_id,
         message,

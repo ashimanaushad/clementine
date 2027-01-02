@@ -17,9 +17,12 @@ This is a terminal application, not a browser-based editor or a GUI application.
 
 A host runs a Clementine session. Each participant starts a client and joins that session. Every client displays the shared document. When a participant performs an edit, the request is sent to the session process; the session processes the operation and sends the resulting document update to the connected clients. Each participant should have an independently represented cursor.
 
-The session process starts with `clementine --serve [SOCKET_PATH]` (or the
-`--new` alias). Protocol clients connect to its Unix socket through the
-`SessionClient` API; the TUI join command is future integration work.
+Illustrative usage from the project design:
+
+- `clem --new` — create/start a new editing session.
+- `clem --join` — join an existing session.
+
+These command forms are design examples from the project report; confirm the final CLI syntax before implementing it.
 
 ### Main capabilities in scope
 
@@ -143,7 +146,7 @@ The project report describes this as the end-to-end workflow. Keep module bounda
 - **Language:** Rust (2021 edition, minimum Rust 1.75).
 - **Platform:** Linux/Unix terminal.
 - **Terminal UI:** ncursesw through a small FFI adapter.
-- **IPC:** Unix Domain Sockets for local session communication.
+- **IPC:** Unix Domain Sockets, planned for the session implementation.
 - **Text model:** persistent, balanced Rope with UTF-8 byte offsets.
 - **Persistence:** Rust standard library file I/O when implemented.
 - **Build:** Cargo.
@@ -163,24 +166,6 @@ cargo test
 CLEMENTINE_BIN="$PWD/target/debug/clementine" python3 tests/smoke_test.py
 CLEMENTINE_BIN="$PWD/target/debug/clementine" python3 tests/test_ui.py
 ```
-
-Start an authoritative session in the foreground with:
-
-```sh
-clementine --serve [SOCKET_PATH]
-```
-
-`--new` is an alias for `--serve`. The default socket is
-`/tmp/clementine.sock`; pass a different path to run another local session.
-The socket's parent directory must already exist, and the server will fail if
-the path already exists rather than removing an unknown file. The socket is
-created with owner-only (`0600`) permissions and removed on orderly shutdown.
-SIGINT and SIGTERM request orderly shutdown. The server starts with an empty
-document; document loading and durable persistence remain future work.
-
-The `SessionClient` API is the protocol test client used by the integration
-tests. Those tests run two clients against one server, check revision ordering
-and final text, and exercise disconnect cleanup before TUI integration.
 
 Use `i` to enter Insert mode, Escape to return to Normal, and `:q` or
 `:q!` to quit. The current editor holds a local, unsaved document.
@@ -213,9 +198,7 @@ tests/
   test_ui.py          terminal editing interactions
 ```
 
-Session IPC and centralized collaboration are implemented in the library.
-The command line can start the session process; the TUI still runs as a local
-editor and is not yet connected to a session.
+Session IPC, collaboration and persistence remain planned work.
 
 ## 7. Development sequence
 

@@ -99,13 +99,6 @@ fn server_messages_round_trip() {
         ),
         (0, ServerMessage::ClientLeft { client_id: 4 }),
         (
-            0,
-            ServerMessage::ClientRoster {
-                client_ids: vec![1, 4, 9],
-            },
-        ),
-        (0, ServerMessage::ClientJoined { client_id: 10 }),
-        (
             19,
             ServerMessage::Snapshot {
                 revision: 3,
@@ -133,7 +126,7 @@ fn cursor_layouts_have_distinct_golden_vectors() {
         },
     };
     let expected = [
-        b'C', b'L', b'M', b'1', 0, 2, 0, 7, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0,
+        b'C', b'L', b'M', b'1', 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0,
         3, 4, 0, 0, 0, 0, 0, 0, 5, 6,
     ];
     assert_eq!(encode_client(&client).unwrap(), expected);
@@ -146,7 +139,7 @@ fn cursor_layouts_have_distinct_golden_vectors() {
         },
     };
     let expected = [
-        b'C', b'L', b'M', b'1', 0, 2, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0,
+        b'C', b'L', b'M', b'1', 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0,
         0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3,
     ];
     assert_eq!(encode_server(&server).unwrap(), expected);
@@ -167,147 +160,10 @@ fn operation_golden_vector() {
         },
     };
     let expected = [
-        b'C', b'L', b'M', b'1', 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0,
+        b'C', b'L', b'M', b'1', 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0,
         0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2, 0xc3, 0xa9,
     ];
     assert_eq!(encode_client(&frame).unwrap(), expected);
-}
-
-#[test]
-fn client_roster_and_joined_have_golden_v2_vectors() {
-    let roster = Frame {
-        request_id: 0,
-        message: ServerMessage::ClientRoster {
-            client_ids: vec![1, 2],
-        },
-    };
-    let roster_expected = [
-        b'C', b'L', b'M', b'1', 0, 2, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0, 0,
-        0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2,
-    ];
-    assert_eq!(encode_server(&roster).unwrap(), roster_expected);
-    assert_eq!(decode_server(&roster_expected).unwrap(), roster);
-
-    let joined = Frame {
-        request_id: 0,
-        message: ServerMessage::ClientJoined { client_id: 3 },
-    };
-    let joined_expected = [
-        b'C', b'L', b'M', b'1', 0, 2, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0,
-        0, 3,
-    ];
-    assert_eq!(encode_server(&joined).unwrap(), joined_expected);
-    assert_eq!(decode_server(&joined_expected).unwrap(), joined);
-}
-
-#[test]
-fn roster_codec_rejects_invalid_ids_counts_and_request_ids() {
-    for client_ids in [vec![], vec![0], vec![2, 1], vec![1, 1]] {
-        let frame = Frame {
-            request_id: 0,
-            message: ServerMessage::ClientRoster { client_ids },
-        };
-        assert_eq!(encode_server(&frame), Err(CodecError::InvalidFormat));
-    }
-    assert_eq!(
-        encode_server(&Frame {
-            request_id: 0,
-            message: ServerMessage::ClientJoined { client_id: 0 },
-        }),
-        Err(CodecError::InvalidFormat)
-    );
-    assert_eq!(
-        encode_server(&Frame {
-            request_id: 1,
-            message: ServerMessage::ClientRoster {
-                client_ids: vec![1],
-            },
-        }),
-        Err(CodecError::InvalidFormat)
-    );
-    assert_eq!(
-        encode_server(&Frame {
-            request_id: 1,
-            message: ServerMessage::ClientJoined { client_id: 3 },
-        }),
-        Err(CodecError::InvalidFormat)
-    );
-
-    let valid = encode_server(&Frame {
-        request_id: 0,
-        message: ServerMessage::ClientRoster {
-            client_ids: vec![1, 2],
-        },
-    })
-    .unwrap();
-    let truncated = valid[..valid.len() - 1].to_vec();
-    let mut trailing = valid.clone();
-    trailing.push(0);
-    let len = u32::from_be_bytes(trailing[16..20].try_into().unwrap()) + 1;
-    trailing[16..20].copy_from_slice(&len.to_be_bytes());
-    let mut malformed = vec![trailing];
-    let mut request_id = valid.clone();
-    request_id[15] = 1;
-    malformed.push(request_id);
-    let mut wrong_count = valid.clone();
-    wrong_count[23] = 3;
-    malformed.push(wrong_count);
-    let mut zero_id = valid.clone();
-    zero_id[31] = 0;
-    zero_id[32..40].fill(0);
-    malformed.push(zero_id);
-    let mut unsorted_ids = valid.clone();
-    unsorted_ids[31] = 2;
-    unsorted_ids[39] = 1;
-    malformed.push(unsorted_ids);
-    assert_eq!(decode_server(&truncated), Err(CodecError::Incomplete));
-    for bytes in malformed {
-        assert_eq!(decode_server(&bytes), Err(CodecError::InvalidFormat));
-    }
-
-    let joined = encode_server(&Frame {
-        request_id: 0,
-        message: ServerMessage::ClientJoined { client_id: 3 },
-    })
-    .unwrap();
-    let truncated_joined = joined[..joined.len() - 1].to_vec();
-    assert_eq!(
-        decode_server(&truncated_joined),
-        Err(CodecError::Incomplete)
-    );
-    let mut bad_joined_request = joined.clone();
-    bad_joined_request[15] = 1;
-    let mut zero_joined_id = joined.clone();
-    zero_joined_id[27] = 0;
-    let mut trailing_joined = joined;
-    trailing_joined.push(0);
-    let len = u32::from_be_bytes(trailing_joined[16..20].try_into().unwrap()) + 1;
-    trailing_joined[16..20].copy_from_slice(&len.to_be_bytes());
-    for bytes in [bad_joined_request, zero_joined_id, trailing_joined] {
-        assert_eq!(decode_server(&bytes), Err(CodecError::InvalidFormat));
-    }
-}
-
-#[test]
-fn roster_codec_accepts_the_maximum_wire_roster() {
-    let frame = Frame {
-        request_id: 0,
-        message: ServerMessage::ClientRoster {
-            client_ids: (1..=PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS as u64).collect(),
-        },
-    };
-    let encoded = encode_server(&frame).unwrap();
-    assert_eq!(encoded.len() - HEADER_BYTES, PROTOCOL_MAX_PAYLOAD_BYTES - 4);
-    assert_eq!(decode_server(&encoded).unwrap(), frame);
-    assert_eq!(
-        encode_server(&Frame {
-            request_id: 0,
-            message: ServerMessage::ClientRoster {
-                client_ids: (1..=PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS as u64 + 1).collect(),
-            },
-        }),
-        Err(CodecError::InvalidFormat)
-    );
 }
 
 #[test]
@@ -348,7 +204,7 @@ fn engine_error_mapping_and_wire_codes() {
             request_id: 0,
             message: ServerMessage::Error {
                 code: wire,
-                supported_version: PROTOCOL_VERSION,
+                supported_version: 1,
             },
         };
         let encoded = encode_server(&frame).unwrap();
@@ -397,34 +253,6 @@ fn stream_accepts_every_split_and_coalesced_frames() {
 }
 
 #[test]
-fn client_decoder_rejects_zero_ids_trailing_data_and_reserved_bits() {
-    let valid = encode_client(&Frame {
-        request_id: 7,
-        message: ClientMessage::Hello,
-    })
-    .unwrap();
-    let mut zero_id = valid.clone();
-    zero_id[8..16].fill(0);
-    assert_eq!(decode_client(&zero_id), Err(CodecError::InvalidFormat));
-
-    let mut trailing = valid.clone();
-    trailing[16..20].copy_from_slice(&1u32.to_be_bytes());
-    trailing.push(0);
-    assert_eq!(decode_client(&trailing), Err(CodecError::InvalidFormat));
-
-    let mut edit = encode_client(&Frame {
-        request_id: 8,
-        message: ClientMessage::Edit {
-            base_revision: 0,
-            operation: operation(Kind::Insert, "x"),
-        },
-    })
-    .unwrap();
-    edit[29] = 1; // first reserved operation byte
-    assert_eq!(decode_client(&edit), Err(CodecError::InvalidFormat));
-}
-
-#[test]
 fn stream_server_and_eof() {
     let frame = Frame {
         request_id: 0,
@@ -469,10 +297,6 @@ fn wire_size_constants_match_layouts() {
     assert_eq!(
         SNAPSHOT_FIXED_BYTES + PROTOCOL_MAX_SNAPSHOT_DOC_BYTES,
         PROTOCOL_MAX_PAYLOAD_BYTES
-    );
-    assert_eq!(
-        CLIENT_ROSTER_FIXED_BYTES + CLIENT_ROSTER_ENTRY_BYTES * PROTOCOL_MAX_CLIENT_ROSTER_CLIENTS,
-        PROTOCOL_MAX_PAYLOAD_BYTES - 4
     );
     assert_eq!(
         HEADER_BYTES + PROTOCOL_MAX_PAYLOAD_BYTES,
