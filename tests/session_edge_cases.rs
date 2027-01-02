@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use clementine::engine::{Document, Kind};
 use clementine::protocol::{
     decode_server, encode_client, ClientMessage, ErrorCode, Frame, Operation, ServerMessage,
-    HEADER_BYTES, PROTOCOL_VERSION,
+    HEADER_BYTES, PROTOCOL_MAX_SNAPSHOT_DOC_BYTES, PROTOCOL_MAX_WELCOME_DOC_BYTES,
+    PROTOCOL_VERSION,
 };
 use clementine::session::{SessionClient, SessionIoError, SessionServer};
 
@@ -110,6 +111,510 @@ fn join(server: &mut SessionServer, dir: &TestDir) -> UnixStream {
     ));
     server.step().unwrap();
     stream
+}
+
+#[test]
+fn late_joiner_receives_current_document_revision_and_later_updates() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut first = join(&mut server, &dir);
+
+    send_frame(
+        &mut first,
+        10,
+        ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 0,
+                end: 0,
+                text: "é\r\n".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert_eq!(receive(&mut first).request_id, 10);
+    assert_eq!(receive(&mut first).request_id, 0);
+
+    send_frame(
+        &mut first,
+        11,
+        ClientMessage::Edit {
+            base_revision: 1,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 4,
+                end: 4,
+                text: "!".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert_eq!(receive(&mut first).request_id, 11);
+    assert_eq!(receive(&mut first).request_id, 0);
+
+    let mut late = connect(&dir);
+    send_frame(&mut late, 20, ClientMessage::Hello);
+    server.step().unwrap();
+    let welcome = receive(&mut late);
+    assert_eq!(welcome.request_id, 20);
+    assert_eq!(
+        welcome.message,
+        ServerMessage::Welcome {
+            client_id: 2,
+            revision: 2,
+            document: "é\r\n!".into(),
+        }
+    );
+    assert_eq!(
+        receive(&mut late).message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1, 2]
+        }
+    );
+    server.step().unwrap();
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
+
+    send_frame(
+        &mut late,
+        21,
+        ClientMessage::Edit {
+            base_revision: 2,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 5,
+                end: 5,
+                text: "?".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut late),
+        Frame {
+            request_id: 21,
+            message: ServerMessage::EditOk {
+                revision: 3,
+                changed: true
+            }
+        }
+    ));
+    let update = receive(&mut late);
+    assert_eq!(update.request_id, 0);
+    assert!(matches!(
+        update.message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            base_revision: 2,
+            new_revision: 3,
+            ..
+        }
+    ));
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 3,
+            ..
+        }
+    ));
+    assert_eq!(server.document().serialize(), "é\r\n!?");
+    assert_eq!(server.document().revision(), 3);
+}
+
+#[test]
+fn clients_receive_accepted_updates_in_strict_revision_order() {
+    let dir = TestDir::new();
+    let mut server = SessionServer::bind(dir.socket(), Document::new()).unwrap();
+    let mut first = join(&mut server, &dir);
+    let mut second = join(&mut server, &dir);
+    let mut third = join(&mut server, &dir);
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 3 }
+    );
+    assert_eq!(
+        receive(&mut second).message,
+        ServerMessage::ClientJoined { client_id: 3 }
+    );
+
+    for (client_id, base_revision, request_id, text) in
+        [(1, 0, 10, "a"), (2, 1, 20, "b"), (3, 2, 30, "c")]
+    {
+        let client = match client_id {
+            1 => &mut first,
+            2 => &mut second,
+            3 => &mut third,
+            _ => unreachable!(),
+        };
+        send_frame(
+            client,
+            request_id,
+            ClientMessage::Edit {
+                base_revision,
+                operation: Operation {
+                    kind: Kind::Insert,
+                    start: base_revision,
+                    end: base_revision,
+                    text: text.into(),
+                },
+            },
+        );
+        server.step().unwrap();
+        let response = receive(client);
+        assert_eq!(response.request_id, request_id);
+        assert!(matches!(
+            response.message,
+            ServerMessage::EditOk { revision, changed: true }
+                if revision == base_revision + 1
+        ));
+        let own_update = receive(client);
+        assert_eq!(own_update.request_id, 0);
+        assert!(matches!(
+            own_update.message,
+            ServerMessage::Update {
+                origin_client_id,
+                base_revision: update_base,
+                new_revision,
+                ..
+            } if origin_client_id == client_id
+                && update_base == base_revision
+                && new_revision == base_revision + 1
+        ));
+
+        server.step().unwrap();
+        for (peer_id, peer) in [(&1, &mut first), (&2, &mut second), (&3, &mut third)] {
+            if *peer_id == client_id {
+                continue;
+            }
+            let update = receive(peer);
+            assert_eq!(update.request_id, 0);
+            assert!(matches!(
+                update.message,
+                ServerMessage::Update {
+                    origin_client_id,
+                    base_revision: update_base,
+                    new_revision,
+                    ..
+                } if origin_client_id == client_id
+                    && update_base == base_revision
+                    && new_revision == base_revision + 1
+            ));
+        }
+    }
+    assert_eq!(server.document().serialize(), "abc");
+    assert_eq!(server.document().revision(), 3);
+}
+
+#[test]
+fn blocked_late_joiner_gets_initial_state_then_updates_in_revision_order() {
+    let dir = TestDir::new();
+    let document = Document::from_bytes(&vec![b'x'; 700_000]).unwrap();
+    let mut server = SessionServer::bind(dir.socket(), document).unwrap();
+
+    let mut first = connect(&dir);
+    send_frame(&mut first, 1, ClientMessage::Hello);
+    let (mut first, _) = read_frames_while_stepping(&mut server, first, 2);
+    let mut second = connect(&dir);
+    send_frame(&mut second, 1, ClientMessage::Hello);
+    let (mut second, _) = read_frames_while_stepping(&mut server, second, 2);
+    server.step().unwrap();
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
+
+    send_frame(
+        &mut first,
+        2,
+        ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 0,
+                end: 0,
+                text: "!".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert_eq!(receive(&mut first).request_id, 2);
+    assert_eq!(receive(&mut first).request_id, 0);
+    assert_eq!(receive(&mut second).request_id, 0);
+
+    // Keep the late joiner unread; its WELCOME is larger than the socket send
+    // buffer, so registration stays pending while existing clients continue.
+    let mut late = connect(&dir);
+    send_frame(&mut late, 3, ClientMessage::Hello);
+    server.step().unwrap();
+
+    send_frame(
+        &mut first,
+        4,
+        ClientMessage::Edit {
+            base_revision: 1,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 1,
+                end: 1,
+                text: "a".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut first),
+        Frame {
+            request_id: 4,
+            message: ServerMessage::EditOk {
+                revision: 2,
+                changed: true
+            }
+        }
+    ));
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            new_revision: 2,
+            ..
+        }
+    ));
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            new_revision: 2,
+            ..
+        }
+    ));
+
+    send_frame(
+        &mut second,
+        5,
+        ClientMessage::Edit {
+            base_revision: 2,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 2,
+                end: 2,
+                text: "b".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut second),
+        Frame {
+            request_id: 5,
+            message: ServerMessage::EditOk {
+                revision: 3,
+                changed: true
+            }
+        }
+    ));
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 3,
+            ..
+        }
+    ));
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            new_revision: 3,
+            ..
+        }
+    ));
+
+    let (_late, frames) = read_frames_while_stepping(&mut server, late, 4);
+    match &frames[0].message {
+        ServerMessage::Welcome {
+            client_id,
+            revision,
+            document,
+        } => {
+            assert_eq!((*client_id, *revision), (3, 1));
+            assert_eq!(document.len(), 700_001);
+            assert!(document.starts_with('!'));
+        }
+        message => panic!("expected WELCOME, got {message:?}"),
+    }
+    assert_eq!(
+        frames[1].message,
+        ServerMessage::ClientRoster {
+            client_ids: vec![1, 2, 3]
+        }
+    );
+    assert_eq!(
+        frames[2].message,
+        ServerMessage::Update {
+            origin_client_id: 1,
+            base_revision: 1,
+            new_revision: 2,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 1,
+                end: 1,
+                text: "a".into(),
+            },
+        }
+    );
+    assert_eq!(frames[2].request_id, 0);
+    assert_eq!(
+        frames[3].message,
+        ServerMessage::Update {
+            origin_client_id: 2,
+            base_revision: 2,
+            new_revision: 3,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: 2,
+                end: 2,
+                text: "b".into(),
+            },
+        }
+    );
+    assert_eq!(frames[3].request_id, 0);
+    assert_eq!(server.document().revision(), 3);
+    assert_eq!(server.document().len(), 700_003);
+}
+
+#[test]
+fn join_rejects_document_over_welcome_limit_and_closes() {
+    let dir = TestDir::new();
+    let document = Document::from_bytes(&vec![b'w'; PROTOCOL_MAX_WELCOME_DOC_BYTES + 1]).unwrap();
+    let mut server = SessionServer::bind(dir.socket(), document).unwrap();
+    let mut stream = connect(&dir);
+    send_frame(&mut stream, 55, ClientMessage::Hello);
+    server.step().unwrap();
+
+    let response = receive(&mut stream);
+    assert_eq!(response.request_id, 0);
+    assert_eq!(
+        response.message,
+        ServerMessage::Error {
+            code: ErrorCode::LimitExceeded,
+            supported_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    assert_eq!(server.document().revision(), 0);
+    assert_eq!(server.document().len(), PROTOCOL_MAX_WELCOME_DOC_BYTES + 1);
+}
+
+#[test]
+fn oversized_resync_snapshot_returns_fatal_zero_id_error() {
+    let dir = TestDir::new();
+    let document = Document::from_bytes(&vec![b's'; PROTOCOL_MAX_WELCOME_DOC_BYTES]).unwrap();
+    let mut server = SessionServer::bind(dir.socket(), document).unwrap();
+
+    let mut first = connect(&dir);
+    send_frame(&mut first, 1, ClientMessage::Hello);
+    let (mut first, _) = read_frames_while_stepping(&mut server, first, 2);
+    let mut second = connect(&dir);
+    send_frame(&mut second, 1, ClientMessage::Hello);
+    let (mut second, _) = read_frames_while_stepping(&mut server, second, 2);
+    server.step().unwrap();
+    assert_eq!(
+        receive(&mut first).message,
+        ServerMessage::ClientJoined { client_id: 2 }
+    );
+
+    send_frame(
+        &mut first,
+        2,
+        ClientMessage::Edit {
+            base_revision: 0,
+            operation: Operation {
+                kind: Kind::Insert,
+                start: u64::try_from(PROTOCOL_MAX_WELCOME_DOC_BYTES).unwrap(),
+                end: u64::try_from(PROTOCOL_MAX_WELCOME_DOC_BYTES).unwrap(),
+                text: "123456789".into(),
+            },
+        },
+    );
+    server.step().unwrap();
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::EditOk {
+            revision: 1,
+            changed: true
+        }
+    ));
+    assert!(matches!(
+        receive(&mut first).message,
+        ServerMessage::Update {
+            new_revision: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        receive(&mut second).message,
+        ServerMessage::Update {
+            new_revision: 1,
+            ..
+        }
+    ));
+    assert_eq!(server.document().len(), PROTOCOL_MAX_SNAPSHOT_DOC_BYTES + 1);
+
+    // A second frame coalesced after the failing resync must not be dispatched.
+    let mut requests = encode_client(&Frame {
+        request_id: 77,
+        message: ClientMessage::ResyncRequest,
+    })
+    .unwrap();
+    requests.extend_from_slice(
+        &encode_client(&Frame {
+            request_id: 78,
+            message: ClientMessage::Edit {
+                base_revision: 1,
+                operation: Operation {
+                    kind: Kind::Insert,
+                    start: 0,
+                    end: 0,
+                    text: "ignored".into(),
+                },
+            },
+        })
+        .unwrap(),
+    );
+    first.write_all(&requests).unwrap();
+    server.step().unwrap();
+
+    let response = receive(&mut first);
+    assert_eq!(response.request_id, 0);
+    assert_eq!(
+        response.message,
+        ServerMessage::Error {
+            code: ErrorCode::LimitExceeded,
+            supported_version: PROTOCOL_VERSION,
+        }
+    );
+    assert_eq!(server.document().revision(), 1);
+    assert_eq!(server.document().len(), PROTOCOL_MAX_SNAPSHOT_DOC_BYTES + 1);
+    match first.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("expected closed connection, got {result:?}"),
+    }
+    assert_eq!(
+        receive(&mut second).message,
+        ServerMessage::ClientLeft { client_id: 1 }
+    );
 }
 
 fn read_frames_while_stepping(
